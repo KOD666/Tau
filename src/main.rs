@@ -1,21 +1,25 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use chrono::Datelike;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use ratatui::crossterm::execute;
 
 use scrollback::app::{Action, App};
 use scrollback::model::Chat;
+use scrollback::onboard::{self, OpenAction, OpenScreen, SidesAction, SidesScreen};
 use scrollback::parse::{DateOrder, Parsed};
 use scrollback::song::Player;
-use scrollback::theme::ThemeSource;
+use scrollback::theme::{Theme, ThemeSource};
 
+const FRAME_POLL: Duration = Duration::from_millis(25);
 const PLAYING_POLL: Duration = Duration::from_millis(250);
 const IDLE_POLL: Duration = Duration::from_secs(1);
 const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -24,6 +28,7 @@ const HELP: &str = "\
 tau — browse exported WhatsApp chats offline
 
 USAGE:
+    tau                 Drop a chat onto the window, or type its path
     tau FILE... [--songs DIR] [--dates dmy|mdy|ymd] [--theme FILE]
     tau --demo [--songs DIR] [--theme FILE]
     tau --help | -h
@@ -37,10 +42,17 @@ OPTIONS:
     -h, --help          Print this help and exit
     -V, --version       Print version and exit
 
+FILES:
+    WhatsApp exports as .zip, .txt, .md or .pdf (PDF needs poppler's pdftotext)
+
 KEYS:
-    ←/→ or h/l          Switch column
-    ↑/↓ or k/j          Move selection or scroll preview
-    PgUp / PgDn         Scroll preview by page
+    ←/→ or f/j          Move between chat, year, month, day and messages
+    ↑/↓ or k/d          Choose from the open list, or scroll the messages
+    PgUp / PgDn         Scroll by page
+    Enter / Esc         Close the open list
+    o                   Open another chat (or just drop it on the window)
+    s                   Set the receiver (left) and the sender (right)
+    i                   Who talked, and this day in earlier years
     g                   Jump to the busiest day of the current year
     Space               Toggle song playback
     q / Esc / Ctrl-c    Quit
@@ -110,10 +122,6 @@ where
         bail!("--demo cannot be used with file arguments");
     }
 
-    if !demo && files.is_empty() {
-        return Ok(Cli::Help);
-    }
-
     Ok(Cli::Run(Config {
         files,
         demo,
@@ -170,58 +178,262 @@ fn load_chats_with(
     Ok((chats, guessed))
 }
 
+enum Screen {
+    Open(OpenScreen),
+    /// Naming the first waiting chat, or the one being read if none is waiting.
+    Sides(SidesScreen),
+    Read,
+}
+
+struct Session {
+    app: App,
+    screen: Screen,
+    /// Chats that are loaded but whose sides haven't been set yet.
+    waiting: VecDeque<Chat>,
+    /// Where the chats of the current batch start in `app.chats`.
+    first_new: usize,
+    last_sender: Option<String>,
+    dates: Option<DateOrder>,
+}
+
+impl Session {
+    fn new(dates: Option<DateOrder>) -> Self {
+        Self {
+            app: App::new(Vec::new()),
+            screen: Screen::Open(OpenScreen::default()),
+            waiting: VecDeque::new(),
+            first_new: 0,
+            last_sender: None,
+            dates,
+        }
+    }
+
+    fn add(&mut self, chats: Vec<Chat>, guessed: Option<DateOrder>) {
+        self.first_new = self.app.chats.len();
+        self.waiting = chats.into();
+        self.app.notice = guessed.map(date_order_notice);
+        self.next_waiting();
+    }
+
+    fn next_waiting(&mut self) {
+        self.screen = match self.waiting.front() {
+            Some(chat) => Screen::Sides(SidesScreen::new(chat, self.last_sender.as_deref())),
+            None => {
+                self.app.select_chat(self.first_new);
+                Screen::Read
+            }
+        };
+    }
+
+    fn add_demo(&mut self) {
+        let mut chats = scrollback::sample::sample();
+        self.first_new = self.app.chats.len();
+        for chat in &mut chats {
+            chat.me = Some(0);
+        }
+        self.app.chats.append(&mut chats);
+        self.next_waiting();
+    }
+
+    fn load(&mut self, paths: &[PathBuf]) {
+        let mut errors = Vec::new();
+        match load_chats(paths, self.dates, &mut errors) {
+            Ok((chats, guessed)) => {
+                self.add(chats, guessed);
+                if !errors.is_empty() {
+                    let skipped = String::from_utf8_lossy(&errors);
+                    self.app.notice =
+                        Some(format!("skipped {}", skipped.trim().replace('\n', ", ")));
+                }
+            }
+            Err(_) => {
+                let text = String::from_utf8_lossy(&errors);
+                self.screen = Screen::Open(OpenScreen {
+                    error: Some(text.trim().to_string()),
+                    ..OpenScreen::default()
+                });
+            }
+        }
+    }
+
+    /// Leaves the current screen for the chat, or for the first screen if there is no chat.
+    fn back(&mut self) {
+        // Stopping partway through several new chats keeps the ones already set up.
+        if !self.waiting.is_empty() && self.first_new < self.app.chats.len() {
+            self.app.select_chat(self.first_new);
+        }
+        self.waiting.clear();
+        self.screen = if self.app.chats.is_empty() {
+            Screen::Open(OpenScreen::default())
+        } else {
+            Screen::Read
+        };
+    }
+
+    fn finish_sides(&mut self) {
+        let Screen::Sides(sides) = &self.screen else {
+            return;
+        };
+        let fresh = self.waiting.pop_front();
+        let is_fresh = fresh.is_some();
+        self.app.chats.extend(fresh);
+        let index = if is_fresh {
+            self.app.chats.len() - 1
+        } else {
+            self.app.chat
+        };
+        if let Some(chat) = self.app.chats.get_mut(index) {
+            sides.apply(chat);
+            if let Some(name) = chat.me.and_then(|i| chat.people.get(usize::from(i))) {
+                self.last_sender = Some(name.clone());
+            }
+        }
+        if is_fresh {
+            self.next_waiting();
+        } else {
+            self.screen = Screen::Read;
+        }
+    }
+
+    fn draw(&mut self, frame: &mut ratatui::Frame, theme: &Theme, player: &Player) {
+        match &self.screen {
+            Screen::Open(open) => onboard::draw_open(frame, open, theme),
+            Screen::Sides(sides) => {
+                let chat = self.waiting.front();
+                if let Some(chat) = chat.or_else(|| self.app.chats.get(self.app.chat)) {
+                    onboard::draw_sides(frame, sides, chat, theme);
+                }
+            }
+            Screen::Read => {
+                let song = player.view(self.app.date.year());
+                scrollback::ui::draw(frame, &mut self.app, theme, song.as_ref());
+            }
+        }
+    }
+
+    /// Handles a key or a dropped file.
+    fn handle(&mut self, event: Event) -> Step {
+        let open_action = match (&mut self.screen, event) {
+            (Screen::Open(open), Event::Key(k)) => open.key(k),
+            (Screen::Open(open), Event::Paste(text)) => open.paste(&text),
+            (Screen::Sides(sides), Event::Key(k)) => {
+                match sides.key(k) {
+                    SidesAction::None => {}
+                    SidesAction::Quit => return Step::Quit,
+                    SidesAction::Back => self.back(),
+                    SidesAction::Done => self.finish_sides(),
+                }
+                return Step::Continue;
+            }
+            (Screen::Read, Event::Key(k)) => {
+                match self.app.key(k) {
+                    Action::None => {}
+                    Action::Quit => return Step::Quit,
+                    Action::ToggleSong => return Step::ToggleSong,
+                    Action::Open => self.screen = Screen::Open(OpenScreen::default()),
+                    Action::Sides => {
+                        if let Some(chat) = self.app.chats.get(self.app.chat) {
+                            self.screen = Screen::Sides(SidesScreen::new(chat, None));
+                        }
+                    }
+                }
+                return Step::Continue;
+            }
+            // Dropping another export while reading opens it.
+            (Screen::Read, Event::Paste(text)) => {
+                let mut open = OpenScreen::default();
+                let action = open.paste(&text);
+                if matches!(action, OpenAction::Load(_)) {
+                    self.screen = Screen::Open(open);
+                }
+                action
+            }
+            _ => return Step::Continue,
+        };
+        match open_action {
+            OpenAction::None => Step::Continue,
+            OpenAction::Quit => Step::Quit,
+            OpenAction::Leave if self.app.chats.is_empty() => Step::Quit,
+            OpenAction::Leave => {
+                self.back();
+                Step::Continue
+            }
+            OpenAction::Demo => {
+                self.add_demo();
+                Step::Continue
+            }
+            OpenAction::Load(paths) => {
+                if let Screen::Open(open) = &mut self.screen {
+                    open.loading = true;
+                }
+                Step::Load(paths)
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Continue,
+    Quit,
+    ToggleSong,
+    Load(Vec<PathBuf>),
+}
+
 fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
-    app: &mut App,
+    session: &mut Session,
     theme_source: &mut ThemeSource,
     player: &mut Player,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
-    let mut prev_year = app.date.year();
+    let mut last_frame = Instant::now();
+    let mut song_year = None;
 
     loop {
+        let reading = matches!(session.screen, Screen::Read);
+        if reading && song_year != Some(session.app.date.year()) {
+            let year = session.app.date.year();
+            song_year = Some(year);
+            player.year_changed(year);
+        }
+
         if dirty {
-            terminal.draw(|f| {
-                scrollback::ui::draw(
-                    f,
-                    app,
-                    theme_source.current(),
-                    player.view(app.date.year()).as_ref(),
-                )
-            })?;
+            terminal.draw(|f| session.draw(f, theme_source.current(), player))?;
             dirty = false;
         }
 
-        let base_poll = if player.is_playing() {
+        let animating = reading && session.app.animating();
+        let base_poll = if animating {
+            FRAME_POLL
+        } else if player.is_playing() {
             PLAYING_POLL
         } else {
             IDLE_POLL
         };
+        if !animating {
+            last_frame = Instant::now();
+        }
         let timeout =
             base_poll.min(THEME_CHECK_INTERVAL.saturating_sub(last_theme_check.elapsed()));
         if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => match app.key(k) {
-                    Action::Quit => break,
-                    Action::ToggleSong => {
-                        let year = app.date.year();
-                        player.toggle(year);
-                        prev_year = year;
-                        dirty = true;
-                    }
-                    Action::None | Action::Open | Action::Sides => {
-                        let year = app.date.year();
-                        if year != prev_year {
-                            prev_year = year;
-                            player.year_changed(year);
-                        }
-                        dirty = true;
-                    }
-                },
-                Event::Resize(_, _) => dirty = true,
-                _ => {}
+            dirty = true;
+            match session.handle(event::read()?) {
+                Step::Continue => {}
+                Step::Quit => break,
+                Step::ToggleSong => player.toggle(session.app.date.year()),
+                Step::Load(paths) => {
+                    // Big exports take a moment, so say so before reading.
+                    terminal.draw(|f| session.draw(f, theme_source.current(), player))?;
+                    session.load(&paths);
+                }
             }
+        }
+        if animating {
+            session.app.tick(last_frame.elapsed());
+            last_frame = Instant::now();
+            dirty = true;
         }
 
         if player.tick() {
@@ -250,23 +462,25 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Cli::Run(config) => {
-            let (chats, guessed) = if config.demo {
-                (scrollback::sample::sample(), None)
-            } else {
-                load_chats(&config.files, config.dates, &mut io::stderr().lock())?
-            };
-
-            let mut app = App::new(chats);
-            if let Some(order) = guessed {
-                app.notice = Some(date_order_notice(order));
+            let mut session = Session::new(config.dates);
+            if config.demo {
+                session.add_demo();
+            } else if !config.files.is_empty() {
+                let (chats, guessed) =
+                    load_chats(&config.files, config.dates, &mut io::stderr().lock())?;
+                session.add(chats, guessed);
+            }
+            if !io::stdout().is_terminal() {
+                bail!("tau needs a terminal to run in, see tau --help");
             }
 
             let mut player = Player::new(config.songs);
-            player.year_changed(app.date.year());
-
             let mut theme_source = ThemeSource::new(config.theme);
             let mut terminal = ratatui::init();
-            let result = run_loop(&mut terminal, &mut app, &mut theme_source, &mut player);
+            // Bracketed paste delivers a dropped file's path in one piece.
+            let _ = execute!(io::stdout(), EnableBracketedPaste);
+            let result = run_loop(&mut terminal, &mut session, &mut theme_source, &mut player);
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
             ratatui::restore();
             player.stop();
             result
@@ -287,6 +501,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -302,8 +517,62 @@ mod tests {
     }
 
     #[test]
-    fn no_args_prints_help() {
-        assert_eq!(parse_args(args(&["tau"])).unwrap(), Cli::Help);
+    fn no_args_starts_on_the_open_screen() {
+        assert!(matches!(
+            parse_args(args(&["tau"])).unwrap(),
+            Cli::Run(Config { files, demo: false, .. }) if files.is_empty()
+        ));
+        assert!(matches!(Session::new(None).screen, Screen::Open(_)));
+    }
+
+    fn press(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn two_person_chat(name: &str) -> Chat {
+        let text = format!("18/07/2022, 17:16 - {name}: hi\n18/07/2022, 17:17 - Me: yo\n");
+        Chat::new(name.into(), scrollback::parse::parse(&text, None).unwrap())
+    }
+
+    #[test]
+    fn each_new_chat_asks_for_sides_then_opens() {
+        let mut s = Session::new(None);
+        s.add(vec![two_person_chat("Asha"), two_person_chat("Ravi")], None);
+        assert!(matches!(s.screen, Screen::Sides(_)));
+        s.handle(press(KeyCode::Enter));
+        assert!(matches!(s.screen, Screen::Sides(_)));
+        s.handle(press(KeyCode::Enter));
+        assert!(matches!(s.screen, Screen::Read));
+        assert_eq!(s.app.chats.len(), 2);
+        assert_eq!(s.app.chat, 0);
+        assert!(s.app.chats.iter().all(|c| c.me == Some(1)));
+
+        // Swap sides later on, without adding a chat.
+        s.handle(press(KeyCode::Char('s')));
+        s.handle(press(KeyCode::Down));
+        s.handle(press(KeyCode::Enter));
+        assert_eq!(s.app.chats[0].me, Some(0));
+        assert_eq!(s.app.chats.len(), 2);
+    }
+
+    #[test]
+    fn a_bad_file_explains_itself_and_esc_backs_out() {
+        let mut s = Session::new(None);
+        s.load(&[PathBuf::from("/nonexistent/chat.txt")]);
+        let Screen::Open(open) = &s.screen else {
+            panic!("expected the open screen");
+        };
+        assert!(
+            open.error
+                .as_ref()
+                .unwrap()
+                .contains("/nonexistent/chat.txt")
+        );
+
+        s.add(vec![two_person_chat("Asha")], None);
+        assert_eq!(s.handle(press(KeyCode::Esc)), Step::Continue);
+        assert!(matches!(s.screen, Screen::Open(_)));
+        assert_eq!(s.handle(press(KeyCode::Esc)), Step::Quit);
     }
 
     #[test]

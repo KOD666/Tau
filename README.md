@@ -1,6 +1,6 @@
 # tau
 
-A fast, private, offline terminal app to travel back through your exported WhatsApp chats — year by year, month by month, day by day — with live desktop theming and optional per-year songs.
+A fast, private, offline terminal app to travel back through your exported WhatsApp chats — year by year, month by month, day by day, laid out like a chat with a clock that follows the conversation — with live desktop theming and optional per-year songs.
 
 Everything stays in memory. Nothing is saved, uploaded, or written to disk.
 
@@ -14,7 +14,7 @@ Requires a recent [Rust](https://rustup.rs/) toolchain (edition 2024).
 cargo install --git https://github.com/KOD666/tau --locked
 ```
 
-> Make sure `~/.cargo/bin` is in your `PATH`, then run `tau --demo`.
+> Make sure `~/.cargo/bin` is in your `PATH`, then run `tau`.
 
 ### From a local clone
 
@@ -54,11 +54,22 @@ Export **without media** (`tau` only reads the chat text, even inside `.zip` arc
 
 ## Usage
 
+Run `tau` on its own and it walks you through:
+
+1. **Drop your chat** onto the window, or type its path and press `Enter`. `Tab` opens the demo instead.
+2. **Set the sides.** The receiver's messages stay on the left, the sender's on the right. `↑↓` swaps them (or picks the sender in a group), `←→` moves between the two names, and typing renames.
+3. **Read.** The card shows the date and time of the message you're on, and rolls to the new time as you scroll.
+
+Chats can be `.zip`, `.txt`, `.md` or `.pdf`, as long as each message starts with a date and time in WhatsApp's style, such as `18/07/2022, 17:16 - Name: message`.
+
 ```sh
+# Start on the drop screen
+tau
+
 # Explore built-in sample chats
 tau --demo
 
-# Open one or more exported .zip or .txt files
+# Open one or more exports directly
 tau path/to/chat1.zip path/to/chat2.txt
 
 # Override ambiguous date order (dmy, mdy, or ymd; case-insensitive)
@@ -77,23 +88,27 @@ tau chat.zip --songs ~/Music
 - `--songs DIR` — directory of per-year songs named `<year>.<mp3|m4a|ogg|opus|flac|wav>`; toggle playback with `Space` (uses an unnamed IPC pair with `mpv`, no socket file on disk)
 - `--dates dmy|mdy|ymd` — override date order when dates are ambiguous; if guessed, the footer notes `dates read as <order>, change with --dates` until you press a key
 - `--theme FILE` — path to a Caelestia `scheme.json` file (defaults to `$XDG_STATE_HOME/caelestia/scheme.json` or `~/.local/state/caelestia/scheme.json`)
-- `-h`, `--help` — print usage and exit (also shown when run with no arguments)
+- `-h`, `--help` — print usage and exit
 - `-V`, `--version` — print version and exit
 
-Files are loaded before the terminal enters the alternate screen. If one file fails to load, its path and reason are printed to stderr and the remaining files still open; exit code `1` is returned only when no files load (or on invalid arguments).
+Files given on the command line are loaded before the terminal enters the alternate screen. If one file fails to load, its path and reason are printed to stderr and the remaining files still open; exit code `1` is returned only when no files load (or on invalid arguments).
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
-| `←` / `→` or `h` / `l` | Switch column (`chats`, `years`, `months`, `days`, `preview`) |
-| `↑` / `↓` or `k` / `j` | Move selection or scroll the message preview |
-| `PgUp` / `PgDn` | Scroll the message preview by a page |
+| `←` / `→` or `f` / `j` | Move between chat, year, month, day and messages |
+| `↑` / `↓` or `k` / `d` | Choose from the open list, or scroll the messages |
+| `PgUp` / `PgDn` | Scroll by a page |
+| `Enter` / `Esc` | Close the open list |
+| `o` | Open another chat (or just drop it on the window) |
+| `s` | Set the receiver and the sender |
+| `i` | Show who talked, and this day in earlier years |
 | `g` | Jump to the busiest day of the current year |
 | `Space` | Toggle song playback |
 | `q` / `Esc` / `Ctrl-c` | Quit |
 
-The window needs to be at least `80 × 20`. At widths `80–119`, `tau` shows a focused view; heights below `32` drop `on this day` and below `26` drop `who talked`.
+Scrolling past the end of a day carries on into the next day with messages. The window needs to be at least `80 × 20`; the clock card shrinks to one line in short, narrow windows.
 
 ## What tau never does
 

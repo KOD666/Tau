@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::ui::SongView;
 
 const EXTENSIONS: [&str; 6] = ["mp3", "m4a", "ogg", "opus", "flac", "wav"];
+#[cfg(unix)]
 const MPV_ERROR_LABEL: &str = "songs need a working mpv";
 const STOPPED_LABEL: &str = "stopped";
 #[cfg(not(unix))]
@@ -10,6 +11,8 @@ const UNSUPPORTED_LABEL: &str = "songs aren't supported yet";
 
 #[cfg(unix)]
 const MAX_READ_BUF: usize = 64 * 1024;
+#[cfg(unix)]
+const MAX_WRITE_BUF: usize = 8 * 1024;
 
 #[cfg(unix)]
 mod unix_ipc {
@@ -21,7 +24,13 @@ mod unix_ipc {
 
     use serde_json::Value;
 
-    use super::MAX_READ_BUF;
+    use super::{MAX_READ_BUF, MAX_WRITE_BUF};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum SendError {
+        Full,
+        Closed,
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub(super) enum Update {
@@ -39,6 +48,7 @@ mod unix_ipc {
         stream: UnixStream,
         child: Option<Child>,
         read_buf: Vec<u8>,
+        write_buf: Vec<u8>,
         discarding_line: bool,
         received_ipc: bool,
     }
@@ -68,16 +78,20 @@ mod unix_ipc {
                 stream: parent_end,
                 child: Some(child),
                 read_buf: Vec::new(),
+                write_buf: Vec::new(),
                 discarding_line: false,
                 received_ipc: false,
             };
 
-            if let Err(err) = session.observe_properties() {
+            if session.observe_properties().is_err() {
                 if let Some(child) = session.child.as_mut() {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
-                return Err(err);
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "failed to send initial mpv observe commands",
+                ));
             }
 
             Ok(session)
@@ -90,27 +104,63 @@ mod unix_ipc {
                 stream,
                 child: None,
                 read_buf: Vec::new(),
+                write_buf: Vec::new(),
                 discarding_line: false,
                 received_ipc: false,
             })
         }
 
-        fn observe_properties(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        pub(super) fn write_buf(&self) -> &[u8] {
+            &self.write_buf
+        }
+
+        #[cfg(test)]
+        pub(super) fn fill_kernel_send_buf(&mut self) -> bool {
+            let filler = vec![b' '; 4096];
+            let mut kernel_filled = 0usize;
+            while kernel_filled < 16 * 1024 * 1024 {
+                match self.stream.write(&filler) {
+                    Ok(n) => kernel_filled += n,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return true,
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
+
+        fn observe_properties(&mut self) -> Result<(), SendError> {
             self.send_raw(b"{\"command\":[\"observe_property\",1,\"time-pos\"]}\n")?;
             self.send_raw(b"{\"command\":[\"observe_property\",2,\"duration\"]}\n")?;
             self.send_raw(b"{\"command\":[\"observe_property\",3,\"pause\"]}\n")?;
             Ok(())
         }
 
-        fn send_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
-            match self.stream.write_all(bytes) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
-                Err(err) => Err(err),
+        fn flush_writes(&mut self) -> Result<(), SendError> {
+            while !self.write_buf.is_empty() {
+                match self.stream.write(&self.write_buf) {
+                    Ok(0) => return Err(SendError::Closed),
+                    Ok(n) => {
+                        self.write_buf.drain(..n);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(_) => return Err(SendError::Closed),
+                }
             }
+            Ok(())
         }
 
-        pub(super) fn set_paused(&mut self, paused: bool) -> io::Result<()> {
+        pub(super) fn send_raw(&mut self, bytes: &[u8]) -> Result<(), SendError> {
+            self.flush_writes()?;
+            if self.write_buf.len().saturating_add(bytes.len()) > MAX_WRITE_BUF {
+                return Err(SendError::Full);
+            }
+            self.write_buf.extend_from_slice(bytes);
+            self.flush_writes()
+        }
+
+        pub(super) fn set_paused(&mut self, paused: bool) -> Result<(), SendError> {
             let cmd = if paused {
                 b"{\"command\":[\"set_property\",\"pause\",true]}\n".as_slice()
             } else {
@@ -122,9 +172,9 @@ mod unix_ipc {
         pub(super) fn poll(&mut self) -> PollOutcome {
             let mut updates = Vec::new();
             let mut chunk = [0u8; 4096];
-            let mut closed = false;
+            let mut closed = matches!(self.flush_writes(), Err(SendError::Closed));
 
-            loop {
+            while !closed {
                 match self.stream.read(&mut chunk) {
                     Ok(0) => {
                         closed = true;
@@ -311,16 +361,22 @@ impl Player {
                 && let Some(session) = self.session.as_mut()
             {
                 let next_playing = !self.playing;
-                if session.set_paused(!next_playing).is_ok() {
-                    self.playing = next_playing;
-                } else {
-                    let failed = session.close_and_did_fail_before_ipc();
-                    self.session = None;
-                    self.reset_stopped(if failed {
-                        MPV_ERROR_LABEL
-                    } else {
-                        STOPPED_LABEL
-                    });
+                match session.set_paused(!next_playing) {
+                    Ok(()) => {
+                        self.playing = next_playing;
+                    }
+                    Err(unix_ipc::SendError::Full) => {
+                        // Keep state unchanged when the bounded IPC write buffer is full.
+                    }
+                    Err(unix_ipc::SendError::Closed) => {
+                        let failed = session.close_and_did_fail_before_ipc();
+                        self.session = None;
+                        self.reset_stopped(if failed {
+                            MPV_ERROR_LABEL
+                        } else {
+                            STOPPED_LABEL
+                        });
+                    }
                 }
                 return;
             }
@@ -338,26 +394,29 @@ impl Player {
             return;
         }
 
-        let was_playing = self.is_playing();
-        self.stop_session_only();
-        self.current_year = Some(year);
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            self.current_year = Some(year);
+            self.reset_stopped(UNSUPPORTED_LABEL);
+            return;
+        }
 
-        if was_playing {
-            #[cfg(unix)]
-            {
+        #[cfg(unix)]
+        {
+            let was_playing = self.is_playing();
+            self.stop_session_only();
+            self.current_year = Some(year);
+
+            if was_playing {
                 self.start_year(&dir, year);
+            } else {
+                let label = match find_song(&dir, year) {
+                    Some(path) => song_label(&path, year),
+                    None => format!("no song for {year}"),
+                };
+                self.reset_stopped(&label);
             }
-            #[cfg(not(unix))]
-            {
-                let _ = dir;
-                self.reset_stopped(UNSUPPORTED_LABEL);
-            }
-        } else {
-            let label = match find_song(&dir, year) {
-                Some(path) => song_label(&path, year),
-                None => format!("no song for {year}"),
-            };
-            self.reset_stopped(&label);
         }
     }
 
@@ -538,6 +597,7 @@ impl Drop for Player {
     }
 }
 
+#[cfg(unix)]
 fn song_label(path: &Path, year: i32) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -558,9 +618,13 @@ pub fn find_song(dir: &Path, year: i32) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::{BufRead, BufReader, Write};
+    #[cfg(unix)]
+    use std::io::{BufRead, BufReader, Read, Write};
+    #[cfg(unix)]
     use std::os::unix::net::UnixStream;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    #[cfg(unix)]
+    use std::time::Duration;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDir {
         path: PathBuf,
@@ -595,6 +659,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn pair() -> (UnixStream, UnixStream) {
         let (a, b) = UnixStream::pair().expect("UnixStream::pair");
         b.set_read_timeout(Some(Duration::from_secs(1)))
@@ -626,6 +691,30 @@ mod tests {
         assert_eq!(find_song(&dir.path, 1999), None);
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_always_reports_unsupported_on_year_change_and_toggle() {
+        let dir = TempDir::new("nonunix");
+        dir.touch("2022.mp3");
+        let mut player = Player::new(Some(dir.path.clone()));
+
+        player.year_changed(2022);
+        let view = player.view(2022).expect("song view present");
+        assert_eq!(view.label, "songs aren't supported yet");
+        assert!(!view.playing);
+
+        player.toggle(2022);
+        let view = player.view(2022).expect("song view present");
+        assert_eq!(view.label, "songs aren't supported yet");
+        assert!(!view.playing);
+
+        player.year_changed(2023);
+        let view = player.view(2023).expect("song view present");
+        assert_eq!(view.label, "songs aren't supported yet");
+        assert!(!view.playing);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn missing_song_shows_no_song_for_year() {
         let dir = TempDir::new("missing");
@@ -639,6 +728,7 @@ mod tests {
         assert_eq!(view.length, 0.0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_mpv_reports_working_mpv_needed() {
         let dir = TempDir::new("nompv");
@@ -656,6 +746,7 @@ mod tests {
         assert!(!player.is_playing());
     }
 
+    #[cfg(unix)]
     #[test]
     fn pause_toggles_and_sends_ipc_command() {
         let dir = TempDir::new("pause");
@@ -684,6 +775,7 @@ mod tests {
         assert_eq!(cmd["command"][2], false);
     }
 
+    #[cfg(unix)]
     #[test]
     fn time_pos_and_duration_update_view() {
         let dir = TempDir::new("progress");
@@ -713,6 +805,7 @@ mod tests {
         assert!(!player.tick());
     }
 
+    #[cfg(unix)]
     #[test]
     fn garbage_and_partial_lines_are_ignored() {
         let dir = TempDir::new("garbage");
@@ -736,6 +829,7 @@ mod tests {
         assert!(view.playing);
     }
 
+    #[cfg(unix)]
     #[test]
     fn closed_connection_becomes_stopped() {
         let dir = TempDir::new("closed");
@@ -753,6 +847,7 @@ mod tests {
         assert_eq!(view.length, 0.0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn year_changed_updates_label_when_stopped_and_stops_when_missing_while_playing() {
         let dir = TempDir::new("yearchange");
@@ -774,6 +869,7 @@ mod tests {
         assert!(!view.playing);
     }
 
+    #[cfg(unix)]
     #[test]
     fn year_changed_while_playing_switches_to_new_song() {
         let dir = TempDir::new("switch");
@@ -814,6 +910,7 @@ mod tests {
         assert!(!player.is_playing());
     }
 
+    #[cfg(unix)]
     #[test]
     fn pause_property_change_updates_playing_state() {
         let dir = TempDir::new("pauseevt");
@@ -832,6 +929,7 @@ mod tests {
         assert!(!player.view(2022).expect("view").playing);
     }
 
+    #[cfg(unix)]
     #[test]
     fn oversized_line_is_discarded_without_breaking_next_event() {
         let dir = TempDir::new("oversized");
@@ -863,5 +961,89 @@ mod tests {
         let view = player.view(2022).expect("view");
         assert_eq!(view.at, 7.0);
         assert!(view.playing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn would_block_write_buffers_complete_command_and_refuses_when_full() {
+        let dir = TempDir::new("wouldblock");
+        let (player_end, mut fake_mpv) = pair();
+        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let session = player.session.as_mut().expect("active session");
+
+        // Fill kernel send buffer until a direct write blocks so queued bytes stay in write_buf.
+        assert!(
+            session.fill_kernel_send_buf(),
+            "expected UnixStream send buffer to hit WouldBlock"
+        );
+
+        // Queue a pause command while blocked: player flips state and buffers complete JSON line.
+        player.toggle(2022);
+        assert!(!player.is_playing());
+        let pending_cmd = b"{\"command\":[\"set_property\",\"pause\",true]}\n";
+        let session = player.session.as_mut().expect("active session");
+        assert_eq!(session.write_buf(), pending_cmd);
+
+        // Fill remaining write_buf capacity, then ensure next toggle refuses without truncating.
+        let padding_len = MAX_WRITE_BUF - session.write_buf().len();
+        let padding = vec![b' '; padding_len];
+        assert_eq!(session.send_raw(&padding), Ok(()));
+        let before_full_len = session.write_buf().len();
+        assert_eq!(before_full_len, MAX_WRITE_BUF);
+
+        player.toggle(2022);
+        assert!(!player.is_playing(), "full buffer must not flip playing state");
+        let session = player.session.as_mut().expect("active session");
+        assert_eq!(session.write_buf().len(), MAX_WRITE_BUF);
+        assert!(session.write_buf().starts_with(pending_cmd));
+
+        // Drain peer on another thread so poll() flushes the buffered command intact.
+        let drainer = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            let mut buf = [0u8; 8192];
+            fake_mpv
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("set read timeout");
+            loop {
+                match fake_mpv.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            || err.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(err) => panic!("unexpected read error: {err}"),
+                }
+            }
+            received
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let _ = player.tick();
+            if player
+                .session
+                .as_ref()
+                .is_some_and(|s| s.write_buf().is_empty())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let received = drainer.join().expect("drainer thread");
+        let needle = b"{\"command\":[\"set_property\",\"pause\",true]}\n";
+        assert!(
+            received.windows(needle.len()).any(|w| w == needle),
+            "expected intact buffered pause command to arrive"
+        );
+        assert!(
+            player
+                .session
+                .as_ref()
+                .is_some_and(|s| s.write_buf().is_empty())
+        );
     }
 }

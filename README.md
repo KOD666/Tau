@@ -34,6 +34,7 @@ Or build without installing:
 
 ### Optional dependencies
 
+- **`pdftotext`** (part of [poppler](https://poppler.freedesktop.org/)) — needed only to open chats saved as PDF.
 - **`mpv`** (Unix only) — needed if you pass `--songs DIR` to play a song for each year. Without it, `tau` still runs and displays `songs need a working mpv`.
 - **Truecolor terminal** (`COLORTERM=truecolor` or `24bit`) — enables live Caelestia dynamic theming. Otherwise `tau` uses standard 16-color terminal colors.
 

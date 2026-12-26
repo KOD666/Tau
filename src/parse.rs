@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -33,6 +34,9 @@ pub struct Parsed {
     pub order: DateOrder,
     pub order_guessed: bool,
 }
+
+const NOT_RECOGNISED: &str = "WhatsApp's export was not recognised: no messages found \
+(expected lines like \"18/07/2022, 17:16 - Name: message\")";
 
 static ANDROID_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -229,6 +233,21 @@ fn detect_order(
     }
 }
 
+/// Rewrites a Markdown line such as `- **18/07/2022, 17:16** - **Jeet:** hi` into the plain
+/// export form. Lines that aren't message headers are returned untouched.
+pub(crate) fn plain_header(line: &str) -> Cow<'_, str> {
+    let body = line.trim_start_matches(['-', '*', '+', '>', '#', '_', '`', ' ', '\t']);
+    if !body.starts_with(|c: char| c.is_ascii_digit() || c == '[') {
+        return Cow::Borrowed(line);
+    }
+    let bare = body.replace("**", "").replace("__", "");
+    if match_header(&bare).is_some() {
+        Cow::Owned(bare)
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
 fn detect_kind(text: &str) -> Kind {
     let trimmed = text.trim();
     if trimmed.eq_ignore_ascii_case("<media omitted>") {
@@ -287,7 +306,7 @@ pub fn parse(text: &str, order: Option<DateOrder>) -> anyhow::Result<Parsed> {
     }
 
     if raw_messages.is_empty() {
-        bail!("WhatsApp's export was not recognised: no messages found");
+        bail!(NOT_RECOGNISED);
     }
 
     let (chosen_order, order_guessed) = detect_order(&timestamps, order);
@@ -319,7 +338,7 @@ pub fn parse(text: &str, order: Option<DateOrder>) -> anyhow::Result<Parsed> {
     }
 
     if messages.is_empty() {
-        bail!("WhatsApp's export was not recognised: no messages found");
+        bail!(NOT_RECOGNISED);
     }
 
     Ok(Parsed {

@@ -1,6 +1,7 @@
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, ErrorKind, Read, Seek};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use anyhow::Context;
 use zip::ZipArchive;
@@ -18,24 +19,94 @@ fn load_with_cap(
     order: Option<DateOrder>,
     cap: u64,
 ) -> anyhow::Result<(String, Parsed)> {
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let reader = BufReader::new(file);
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    if file.metadata()?.is_dir() {
+        anyhow::bail!("that's a folder, tau needs the chat file inside it");
+    }
 
-    let is_zip = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+    // Go by content, not extension: exports get renamed on their way off a phone.
+    let mut magic = Vec::new();
+    file.by_ref().take(5).read_to_end(&mut magic)?;
+    file.rewind()?;
+    let has_ext = |want: &str| {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
+    };
 
-    let (chat_name, text) = if is_zip {
-        let (entry_name, text) = read_zip(reader, cap)?;
+    let (chat_name, text) = if magic.starts_with(b"PK") || has_ext("zip") {
+        let (entry_name, text) = read_zip(BufReader::new(file), cap)?;
+        let text = if entry_name.to_ascii_lowercase().ends_with(".md") {
+            plain_markdown(&text)
+        } else {
+            text
+        };
         (chat_name_from_zip(path, &entry_name), text)
+    } else if magic == b"%PDF-" {
+        (chat_name_from_path(path), read_pdf(file, cap)?)
     } else {
-        let text = read_text(reader, cap)?;
+        let text = read_text(BufReader::new(file), cap)?;
+        let text = if has_ext("md") || has_ext("markdown") {
+            plain_markdown(&text)
+        } else {
+            text
+        };
         (chat_name_from_path(path), text)
     };
 
     let parsed = crate::parse::parse(&text, order)?;
     Ok((chat_name, parsed))
+}
+
+fn plain_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        out.push_str(&crate::parse::plain_header(line));
+        out.push('\n');
+    }
+    out
+}
+
+/// Text of a PDF via poppler's `pdftotext`, piped both ways so nothing touches the disk.
+fn read_pdf(file: File, cap: u64) -> anyhow::Result<String> {
+    let mut child = Command::new("pdftotext")
+        .args(["-layout", "-enc", "UTF-8", "-", "-"])
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| match err.kind() {
+            ErrorKind::NotFound => {
+                anyhow::anyhow!("reading a PDF needs pdftotext, install poppler (poppler-utils)")
+            }
+            _ => anyhow::Error::new(err).context("failed to run pdftotext"),
+        })?;
+    let stdout = child.stdout.take().context("pdftotext gave no output")?;
+    let text = read_text(stdout, cap);
+    if text.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let text = text?;
+    if !status.success() {
+        anyhow::bail!("pdftotext could not read this PDF");
+    }
+    Ok(plain_pdf(&text))
+}
+
+/// Page layout adds indents, blank lines and form feeds that aren't part of the chat.
+fn plain_pdf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let line = line.replace('\u{c}', "");
+        let line = line.trim();
+        if !line.is_empty() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn read_zip<R: Read + Seek>(r: R, cap: u64) -> anyhow::Result<(String, String)> {
@@ -64,7 +135,7 @@ fn read_zip<R: Read + Seek>(r: R, cap: u64) -> anyhow::Result<(String, String)> 
         }
 
         let base = entry_basename(&name);
-        if !has_txt_extension(base) {
+        if chat_stem(base).is_none() {
             continue;
         }
 
@@ -91,7 +162,7 @@ fn read_zip<R: Read + Seek>(r: R, cap: u64) -> anyhow::Result<(String, String)> 
     }
 
     let Some((_, _, best_idx, entry_name)) = best else {
-        anyhow::bail!("no .txt chat export found in zip archive");
+        anyhow::bail!("no .txt or .md chat export found in zip archive");
     };
 
     let entry = archive.by_index(best_idx)?;
@@ -122,8 +193,13 @@ fn entry_basename(name: &str) -> &str {
     name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
-fn has_txt_extension(name: &str) -> bool {
-    name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".txt")
+/// The name without its extension, if the extension is one a chat can have inside a zip.
+fn chat_stem(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    ["txt", "text", "md"]
+        .iter()
+        .any(|want| ext.eq_ignore_ascii_case(want))
+        .then_some(stem)
 }
 
 fn chat_name_from_zip(zip_path: &Path, entry_name: &str) -> String {
@@ -131,11 +207,7 @@ fn chat_name_from_zip(zip_path: &Path, entry_name: &str) -> String {
     if base.eq_ignore_ascii_case("_chat.txt") {
         return chat_name_from_path(zip_path);
     }
-    let stem = if has_txt_extension(base) {
-        &base[..base.len() - 4]
-    } else {
-        base
-    };
+    let stem = chat_stem(base).unwrap_or(base);
     let cleaned = clean_chat_name(stem);
     if cleaned.is_empty() {
         chat_name_from_path(zip_path)
@@ -192,6 +264,20 @@ mod tests {
             zw.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn markdown_and_pdf_text_become_plain_exports() {
+        let md = "# Chat\n\n- **18/07/2022, 17:16** - **Jeet:** hi *there*\n> [18/07/2022, 17:17:01] Arya: yo\n- a list item\n";
+        let parsed = crate::parse::parse(&plain_markdown(md), None).unwrap();
+        assert_eq!(parsed.people, vec!["Jeet", "Arya"]);
+        assert_eq!(parsed.messages[0].text.as_ref(), "hi *there*");
+        assert_eq!(parsed.messages[1].text.as_ref(), "yo\n- a list item");
+
+        let pdf = "   18/07/2022, 17:16 - Jeet: hi\n\n   wrapped\n\u{c}   18/07/2022, 17:17 - Arya: yo\n\u{c}";
+        let parsed = crate::parse::parse(&plain_pdf(pdf), None).unwrap();
+        assert_eq!(parsed.messages[0].text.as_ref(), "hi\nwrapped");
+        assert_eq!(parsed.messages[1].text.as_ref(), "yo");
     }
 
     #[test]

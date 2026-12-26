@@ -172,7 +172,10 @@ fn resolve_date(raw: RawDate, order: DateOrder) -> Option<NaiveDate> {
     }
 }
 
-fn backward_jumps_and_invalid(timestamps: &[(RawDate, NaiveTime)], order: DateOrder) -> (usize, usize) {
+fn backward_jumps_and_invalid(
+    timestamps: &[(RawDate, NaiveTime)],
+    order: DateOrder,
+) -> (usize, usize) {
     let mut jumps = 0usize;
     let mut invalid = 0usize;
     let mut prev: Option<NaiveDateTime> = None;
@@ -510,8 +513,9 @@ second\tline\x08!
 
         let only_system = "13/08/21, 9:00 pm - Messages are end-to-end encrypted.\n";
         let err2 = parse(only_system, None).unwrap_err();
-        assert!(err2
-            .to_string()
-            .contains("WhatsApp's export was not recognised"));
+        assert!(
+            err2.to_string()
+                .contains("WhatsApp's export was not recognised")
+        );
     }
 }

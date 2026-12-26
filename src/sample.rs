@@ -385,7 +385,10 @@ mod tests {
             "it is raining here",
             "happy birthday Dev",
         ] {
-            assert!(all_text.contains(snippet), "missing joke snippet: {snippet}");
+            assert!(
+                all_text.contains(snippet),
+                "missing joke snippet: {snippet}"
+            );
         }
 
         let family = chats

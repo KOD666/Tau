@@ -753,7 +753,8 @@ mod tests {
         let (player_end, fake_mpv) = pair();
         let mut reader = BufReader::new(fake_mpv);
 
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
         assert!(player.is_playing());
 
         player.toggle(2022);
@@ -780,7 +781,8 @@ mod tests {
     fn time_pos_and_duration_update_view() {
         let dir = TempDir::new("progress");
         let (player_end, mut fake_mpv) = pair();
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
 
         writeln!(
             fake_mpv,
@@ -810,7 +812,8 @@ mod tests {
     fn garbage_and_partial_lines_are_ignored() {
         let dir = TempDir::new("garbage");
         let (player_end, mut fake_mpv) = pair();
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
 
         write!(
             fake_mpv,
@@ -834,7 +837,8 @@ mod tests {
     fn closed_connection_becomes_stopped() {
         let dir = TempDir::new("closed");
         let (player_end, fake_mpv) = pair();
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
 
         drop(fake_mpv);
         assert!(player.tick());
@@ -853,7 +857,8 @@ mod tests {
         let dir = TempDir::new("yearchange");
         dir.touch("2022.mp3");
         let (player_end, _fake_mpv) = pair();
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
 
         // Switching to a year with no song while playing stops playback.
         player.year_changed(2023);
@@ -876,7 +881,8 @@ mod tests {
         dir.touch("2022.mp3");
         dir.touch("2023.flac");
         let (player_end, _fake_mpv) = pair();
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
 
         // Point at a missing mpv binary so switching attempts to launch the new track.
         player.set_mpv_bin_for_test(PathBuf::from("/nonexistent/scrollback-missing-mpv"));
@@ -915,7 +921,8 @@ mod tests {
     fn pause_property_change_updates_playing_state() {
         let dir = TempDir::new("pauseevt");
         let (player_end, mut fake_mpv) = pair();
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
 
         writeln!(
             fake_mpv,
@@ -934,7 +941,8 @@ mod tests {
     fn oversized_line_is_discarded_without_breaking_next_event() {
         let dir = TempDir::new("oversized");
         let (player_end, mut fake_mpv) = pair();
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
 
         let handle = std::thread::spawn(move || {
             let mut blob = vec![b'x'; MAX_READ_BUF + 1024];
@@ -968,7 +976,8 @@ mod tests {
     fn would_block_write_buffers_complete_command_and_refuses_when_full() {
         let dir = TempDir::new("wouldblock");
         let (player_end, mut fake_mpv) = pair();
-        let mut player = Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
+        let mut player =
+            Player::from_stream_for_test(dir.path.clone(), 2022, "2022.mp3", player_end);
         let session = player.session.as_mut().expect("active session");
 
         // Fill kernel send buffer until a direct write blocks so queued bytes stay in write_buf.
@@ -992,7 +1001,10 @@ mod tests {
         assert_eq!(before_full_len, MAX_WRITE_BUF);
 
         player.toggle(2022);
-        assert!(!player.is_playing(), "full buffer must not flip playing state");
+        assert!(
+            !player.is_playing(),
+            "full buffer must not flip playing state"
+        );
         let session = player.session.as_mut().expect("active session");
         assert_eq!(session.write_buf().len(), MAX_WRITE_BUF);
         assert!(session.write_buf().starts_with(pending_cmd));

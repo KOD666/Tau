@@ -96,9 +96,9 @@ where
             Long("theme") => theme = Some(PathBuf::from(parser.value()?)),
             Long("dates") => {
                 let value = parser.value()?;
-                let s = value
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("invalid --dates value: expected dmy, mdy, or ymd"))?;
+                let s = value.into_string().map_err(|_| {
+                    anyhow::anyhow!("invalid --dates value: expected dmy, mdy, or ymd")
+                })?;
                 dates = Some(parse_date_order(&s)?);
             }
             Value(val) => files.push(PathBuf::from(val)),

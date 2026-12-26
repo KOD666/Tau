@@ -165,9 +165,19 @@ mod tests {
     #[test]
     fn sorts_out_of_order_and_preserves_equal_timestamp_file_order() {
         let msgs = vec![
-            msg(dt(2024, 3, 10, 12, 0, 0), 1, "second-ts-first-in-file", Kind::Text),
+            msg(
+                dt(2024, 3, 10, 12, 0, 0),
+                1,
+                "second-ts-first-in-file",
+                Kind::Text,
+            ),
             msg(dt(2024, 3, 10, 9, 0, 0), 0, "first-ts", Kind::Text),
-            msg(dt(2024, 3, 10, 12, 0, 0), 0, "second-ts-second-in-file", Kind::Text),
+            msg(
+                dt(2024, 3, 10, 12, 0, 0),
+                0,
+                "second-ts-second-in-file",
+                Kind::Text,
+            ),
             msg(dt(2023, 12, 31, 23, 59, 0), 1, "earlier-year", Kind::Text),
         ];
         let chat = Chat::new("Test".into(), parsed(vec!["A", "B"], msgs));
@@ -267,7 +277,8 @@ mod tests {
     }
 
     #[test]
-    fn on_this_day_returns_first_text_per_earlier_year_newest_first_and_skips_media_only_and_leap_mismatch() {
+    fn on_this_day_returns_first_text_per_earlier_year_newest_first_and_skips_media_only_and_leap_mismatch()
+     {
         let msgs = vec![
             msg(dt(2020, 2, 29, 8, 0, 0), 0, "<Media omitted>", Kind::Media),
             msg(dt(2020, 2, 29, 9, 0, 0), 1, "leap-2020-text", Kind::Text),

@@ -28,6 +28,7 @@ Or build without installing:
 
 ```sh
 ./build.sh          # builds target/release/tau (~2.8 MB, stripped)
+./build.sh local    # builds, then links `tau` to this folder's build
 ./build.sh check    # runs rustfmt check, clippy (-D warnings), and tests
 ./build.sh clean    # removes target/
 ```

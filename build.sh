@@ -10,11 +10,12 @@ BIN_DEBUG="$TARGET_DIR/debug/tau"
 
 usage() {
   cat <<'EOF'
-Usage: ./build.sh [release|debug|install|check|clean]
+Usage: ./build.sh [release|debug|local|install|check|clean]
 
 Commands:
   release  Build the stripped release binary (default)
   debug    Build the debug binary
+  local    Build, then make 'tau' run this folder's build (link in ~/.local/bin)
   install  Install the 'tau' binary to ~/.cargo/bin
   check    Run rustfmt check, clippy (-D warnings), and unit tests
   clean    Remove Cargo build artifacts (target/)
@@ -61,6 +62,28 @@ case "$cmd" in
     check_disk
     cargo build -j "$JOBS"
     echo "Built: $BIN_DEBUG ($(du -h "$BIN_DEBUG" | awk '{print $1}'))"
+    ;;
+  local)
+    require_cargo
+    check_disk
+    link_dir="$HOME/.local/bin"
+    link="$link_dir/tau"
+    if [[ -e "$link" && ! -L "$link" ]]; then
+      echo "error: $link already exists and is not a link; move it away first" >&2
+      exit 1
+    fi
+    cargo build -j "$JOBS" --release
+    mkdir -p "$link_dir"
+    ln -sfn "$PWD/$BIN_RELEASE" "$link"
+    echo "Linked: $link -> $PWD/$BIN_RELEASE"
+    found="$(command -v tau || true)"
+    if [[ "$found" == "$link" ]]; then
+      echo "Run: tau"
+    elif [[ -n "$found" ]]; then
+      echo "warning: 'tau' runs $found instead; put $link_dir earlier in your PATH" >&2
+    else
+      echo "warning: add $link_dir to your PATH, then run: tau" >&2
+    fi
     ;;
   install)
     require_cargo

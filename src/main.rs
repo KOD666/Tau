@@ -21,13 +21,13 @@ const IDLE_POLL: Duration = Duration::from_secs(1);
 const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 const HELP: &str = "\
-scrollback — browse exported WhatsApp chats offline
+tau — browse exported WhatsApp chats offline
 
 USAGE:
-    scrollback FILE... [--songs DIR] [--dates dmy|mdy|ymd] [--theme FILE]
-    scrollback --demo [--songs DIR] [--theme FILE]
-    scrollback --help | -h
-    scrollback --version | -V
+    tau FILE... [--songs DIR] [--dates dmy|mdy|ymd] [--theme FILE]
+    tau --demo [--songs DIR] [--theme FILE]
+    tau --help | -h
+    tau --version | -V
 
 OPTIONS:
     --demo              Open built-in sample chats
@@ -246,7 +246,7 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Cli::Version => {
-            let _ = writeln!(io::stdout(), "scrollback {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(io::stdout(), "tau {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Cli::Run(config) => {
@@ -303,28 +303,22 @@ mod tests {
 
     #[test]
     fn no_args_prints_help() {
-        assert_eq!(parse_args(args(&["scrollback"])).unwrap(), Cli::Help);
+        assert_eq!(parse_args(args(&["tau"])).unwrap(), Cli::Help);
     }
 
     #[test]
     fn help_flags() {
-        assert_eq!(
-            parse_args(args(&["scrollback", "--help"])).unwrap(),
-            Cli::Help
-        );
-        assert_eq!(parse_args(args(&["scrollback", "-h"])).unwrap(), Cli::Help);
+        assert_eq!(parse_args(args(&["tau", "--help"])).unwrap(), Cli::Help);
+        assert_eq!(parse_args(args(&["tau", "-h"])).unwrap(), Cli::Help);
     }
 
     #[test]
     fn version_flags() {
         assert_eq!(
-            parse_args(args(&["scrollback", "--version"])).unwrap(),
+            parse_args(args(&["tau", "--version"])).unwrap(),
             Cli::Version
         );
-        assert_eq!(
-            parse_args(args(&["scrollback", "-V"])).unwrap(),
-            Cli::Version
-        );
+        assert_eq!(parse_args(args(&["tau", "-V"])).unwrap(), Cli::Version);
     }
 
     #[test]

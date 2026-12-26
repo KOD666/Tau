@@ -283,7 +283,7 @@ fn draw_too_small(buf: &mut Buffer, area: Rect, theme: &Theme) {
 fn draw_header(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
     let badge = "read-only, offline";
     let badge_w = badge.width();
-    let title = "scrollback";
+    let title = "tau";
     let chat_name = app.chats.get(app.chat).map_or("—", |c| c.name.as_str());
     let path = format!(
         "{chat_name} / {} / {} / {:02}",
@@ -1248,7 +1248,7 @@ mod tests {
         let buf = render(132, 38, &mut app, &theme, None);
         let text = buffer_text(&buf);
 
-        assert!(text.contains("scrollback"), "missing title:\n{text}");
+        assert!(text.contains("tau"), "missing title:\n{text}");
         assert!(
             text.contains("Hostel Gang / 2022 / Sep / 12"),
             "missing header path:\n{text}"

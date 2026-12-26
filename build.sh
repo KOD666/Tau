@@ -5,16 +5,17 @@ cd "$(dirname "$0")"
 
 JOBS="${CARGO_BUILD_JOBS:-4}"
 TARGET_DIR="target"
-BIN_RELEASE="$TARGET_DIR/release/scrollback"
-BIN_DEBUG="$TARGET_DIR/debug/scrollback"
+BIN_RELEASE="$TARGET_DIR/release/tau"
+BIN_DEBUG="$TARGET_DIR/debug/tau"
 
 usage() {
   cat <<'EOF'
-Usage: ./build.sh [release|debug|check|clean]
+Usage: ./build.sh [release|debug|install|check|clean]
 
 Commands:
   release  Build the stripped release binary (default)
   debug    Build the debug binary
+  install  Install the 'tau' binary to ~/.cargo/bin
   check    Run rustfmt check, clippy (-D warnings), and unit tests
   clean    Remove Cargo build artifacts (target/)
 
@@ -60,6 +61,12 @@ case "$cmd" in
     check_disk
     cargo build -j "$JOBS"
     echo "Built: $BIN_DEBUG ($(du -h "$BIN_DEBUG" | awk '{print $1}'))"
+    ;;
+  install)
+    require_cargo
+    check_disk
+    cargo install --path . --locked -j "$JOBS"
+    echo "Installed: tau (ensure ~/.cargo/bin is in your PATH)"
     ;;
   check)
     require_cargo

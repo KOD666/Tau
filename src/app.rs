@@ -1,10 +1,17 @@
-use chrono::{Datelike, NaiveDate};
+use std::time::Duration;
+
+use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::model::Chat;
+use crate::parse::{Kind, Message};
 
 const DEFAULT_PAGE_STEP: usize = 10;
+const CLOCK_EASE_SECS: f64 = 0.09;
+/// A pause this long starts a new run, with its own name and time.
+const RUN_GAP_MINUTES: i64 = 5;
+const MAX_BUBBLE_W: usize = 72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
@@ -20,25 +27,39 @@ pub enum Action {
     None,
     Quit,
     ToggleSong,
+    /// Open another chat.
+    Open,
+    /// Change who is the receiver and who is the sender.
+    Sides,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WrappedLine {
+pub(crate) enum RowKind {
+    /// Space between two runs of messages.
+    Gap,
+    /// Name and time above a run of messages from one person.
+    Name,
+    /// One line of a message; `block_w` is the width of the whole message.
+    Text { text: String, block_w: usize },
+}
+
+/// One line of the message area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Row {
     pub msg_index: usize,
-    pub is_first: bool,
-    pub text: String,
+    pub kind: RowKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WrapCacheKey {
     chat: usize,
     date: NaiveDate,
-    wrap_width: usize,
+    width: usize,
 }
 
 struct WrapCache {
     key: WrapCacheKey,
-    lines: Vec<WrappedLine>,
+    rows: Vec<Row>,
 }
 
 pub struct App {
@@ -48,7 +69,15 @@ pub struct App {
     pub date: NaiveDate,
     pub scroll: usize,
     pub notice: Option<String>,
+    /// Whether the day's details panel is open.
+    pub info: bool,
     preview_rows: usize,
+    /// Furthest scroll position of the day on screen; unknown until it has been drawn.
+    max_scroll: Option<usize>,
+    /// Time of the message being read, in minutes since midnight, and what the clock
+    /// shows on its way there.
+    clock_target: Option<f64>,
+    clock_shown: Option<f64>,
     wrap_cache: Option<WrapCache>,
 }
 
@@ -154,6 +183,54 @@ fn wrap_paragraph(para: &str, max_width: usize, out: &mut Vec<String>) {
     }
 }
 
+/// What a message reads as on screen: attachments become a marked file name.
+pub(crate) fn display_text(msg: &Message) -> String {
+    if msg.kind == Kind::Text {
+        return msg.text.to_string();
+    }
+    let mut lines = msg.text.trim().splitn(2, '\n');
+    let first = lines.next().unwrap_or("").trim();
+    let name = first
+        .trim_start_matches("<attached:")
+        .trim_end_matches("(file attached)")
+        .trim_matches(['<', '>', ' ']);
+    let mut out = format!("▣ {name}");
+    if let Some(caption) = lines.next() {
+        out.push('\n');
+        out.push_str(caption);
+    }
+    out
+}
+
+fn build_rows(msgs: &[Message], width: usize) -> Vec<Row> {
+    let bubble_w = (width * 7 / 10).clamp(1, MAX_BUBBLE_W);
+    let mut rows = Vec::new();
+    for (msg_index, msg) in msgs.iter().enumerate() {
+        let prev = msg_index.checked_sub(1).map(|i| &msgs[i]);
+        let same_run = prev
+            .is_some_and(|p| p.who == msg.who && (msg.at - p.at).num_minutes() < RUN_GAP_MINUTES);
+        if !same_run {
+            if prev.is_some() {
+                rows.push(Row {
+                    msg_index,
+                    kind: RowKind::Gap,
+                });
+            }
+            rows.push(Row {
+                msg_index,
+                kind: RowKind::Name,
+            });
+        }
+        let lines = wrap_text(&display_text(msg), bubble_w);
+        let block_w = lines.iter().map(|l| l.width()).max().unwrap_or(0);
+        rows.extend(lines.into_iter().map(|text| Row {
+            msg_index,
+            kind: RowKind::Text { text, block_w },
+        }));
+    }
+    rows
+}
+
 impl App {
     pub fn new(chats: Vec<Chat>) -> App {
         let date = chats
@@ -162,12 +239,16 @@ impl App {
             .unwrap_or_else(fallback_date);
         App {
             chats,
-            focus: Column::Days,
+            focus: Column::Preview,
             chat: 0,
             date,
             scroll: 0,
             notice: None,
+            info: false,
             preview_rows: 0,
+            max_scroll: None,
+            clock_target: None,
+            clock_shown: None,
             wrap_cache: None,
         }
     }
@@ -186,9 +267,27 @@ impl App {
         }
 
         match k.code {
+            KeyCode::Esc if self.focus != Column::Preview => {
+                self.focus = Column::Preview;
+                Action::None
+            }
+            KeyCode::Esc if self.info => {
+                self.info = false;
+                Action::None
+            }
             KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
+            KeyCode::Enter => {
+                self.focus = Column::Preview;
+                Action::None
+            }
+            KeyCode::Char('o') => Action::Open,
+            KeyCode::Char('s') => Action::Sides,
+            KeyCode::Char('i') => {
+                self.info = !self.info;
+                Action::None
+            }
             KeyCode::Char(' ') => Action::ToggleSong,
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('f' | 'h') => {
                 self.focus = match self.focus {
                     Column::Chats => Column::Chats,
                     Column::Years => Column::Chats,
@@ -198,7 +297,7 @@ impl App {
                 };
                 Action::None
             }
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('j' | 'l') => {
                 self.focus = match self.focus {
                     Column::Chats => Column::Years,
                     Column::Years => Column::Months,
@@ -212,16 +311,16 @@ impl App {
                 self.move_vertical(-1);
                 Action::None
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('d') => {
                 self.move_vertical(1);
                 Action::None
             }
             KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_sub(self.page_step());
+                self.scroll_by(-(self.page_step() as isize));
                 Action::None
             }
             KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_add(self.page_step());
+                self.scroll_by(self.page_step() as isize);
                 Action::None
             }
             KeyCode::Char('g') => {
@@ -251,18 +350,73 @@ impl App {
 
     fn move_vertical(&mut self, delta: isize) {
         match self.focus {
-            Column::Preview => {
-                if delta < 0 {
-                    self.scroll = self.scroll.saturating_sub(1);
-                } else {
-                    self.scroll = self.scroll.saturating_add(1);
-                }
-            }
+            Column::Preview => self.scroll_by(delta),
             Column::Chats => self.move_chat(delta),
             Column::Years => self.move_year(delta),
             Column::Months => self.move_month(delta),
             Column::Days => self.move_day(delta),
         }
+    }
+
+    /// Scrolls the messages, running on into the next or previous day at either end.
+    fn scroll_by(&mut self, delta: isize) {
+        let chat = self.chats.get(self.chat);
+        if delta > 0 && self.max_scroll.is_some_and(|max| self.scroll >= max) {
+            if let Some(next) = chat.and_then(|c| c.next_day(self.date)) {
+                self.date = next;
+                self.scroll = 0;
+                self.max_scroll = None;
+            }
+        } else if delta < 0 && self.scroll == 0 && self.max_scroll.is_some() {
+            if let Some(prev) = chat.and_then(|c| c.prev_day(self.date)) {
+                self.date = prev;
+                // Clamped to the end of that day when it is drawn.
+                self.scroll = usize::MAX;
+                self.max_scroll = None;
+            }
+        } else {
+            self.scroll = self.scroll.saturating_add_signed(delta);
+        }
+    }
+
+    /// Shows the chat at `index`, starting from its busiest recent day.
+    pub fn select_chat(&mut self, index: usize) {
+        if let Some(chat) = self.chats.get(index) {
+            self.chat = index;
+            self.date = start_date_for(chat);
+            self.scroll = 0;
+            self.focus = Column::Preview;
+        }
+    }
+
+    pub(crate) fn set_clock(&mut self, time: Option<NaiveTime>) {
+        self.clock_target = time.map(|t| f64::from(t.num_seconds_from_midnight()) / 60.0);
+        if self.clock_shown.is_none() {
+            self.clock_shown = self.clock_target;
+        }
+    }
+
+    /// Minutes since midnight on the clock, or `None` on a day without messages.
+    pub(crate) fn clock_minutes(&self) -> Option<f64> {
+        self.clock_target.and(self.clock_shown)
+    }
+
+    pub fn animating(&self) -> bool {
+        self.clock_target.is_some() && self.clock_shown != self.clock_target
+    }
+
+    /// Rolls the clock toward the current message's time, through midnight if that's nearer.
+    pub fn tick(&mut self, elapsed: Duration) {
+        let (Some(target), Some(shown)) = (self.clock_target, self.clock_shown) else {
+            return;
+        };
+        let gap = (target - shown + 720.0).rem_euclid(1440.0) - 720.0;
+        let step = gap * (1.0 - (-elapsed.as_secs_f64() / CLOCK_EASE_SECS).exp());
+        self.clock_shown = Some(if (gap - step).abs() < 1.0 {
+            target
+        } else {
+            (shown + step).rem_euclid(1440.0)
+        });
     }
 
     fn move_chat(&mut self, delta: isize) {
@@ -348,41 +502,33 @@ impl App {
         self.scroll = 0;
     }
 
-    pub(crate) fn set_preview_rows(&mut self, rows: usize) {
-        self.preview_rows = rows;
+    /// Records the size of the message area and keeps the scroll position inside the day.
+    pub(crate) fn fit_scroll(&mut self, total: usize, visible: usize) {
+        let max = total.saturating_sub(visible);
+        self.preview_rows = visible;
+        self.max_scroll = Some(max);
+        self.scroll = self.scroll.min(max);
     }
 
-    pub(crate) fn cached_lines(&self) -> &[WrappedLine] {
-        match self.wrap_cache.as_ref() {
-            Some(c) => &c.lines,
-            None => &[],
-        }
+    pub(crate) fn cached_rows(&self) -> &[Row] {
+        self.wrap_cache.as_ref().map_or(&[], |c| &c.rows)
     }
 
-    pub(crate) fn wrapped_lines(&mut self, wrap_width: usize) -> &[WrappedLine] {
+    pub(crate) fn rows(&mut self, width: usize) -> &[Row] {
         let key = WrapCacheKey {
             chat: self.chat,
             date: self.date,
-            wrap_width,
+            width,
         };
-        let cache_hit = self.wrap_cache.as_ref().is_some_and(|c| c.key == key);
-        if !cache_hit {
-            let mut lines = Vec::new();
-            if let Some(chat) = self.chats.get(self.chat) {
-                for (msg_index, msg) in chat.day(self.date).iter().enumerate() {
-                    let wrapped = wrap_text(&msg.text, wrap_width);
-                    for (i, text) in wrapped.into_iter().enumerate() {
-                        lines.push(WrappedLine {
-                            msg_index,
-                            is_first: i == 0,
-                            text,
-                        });
-                    }
-                }
-            }
-            self.wrap_cache = Some(WrapCache { key, lines });
+        if self.wrap_cache.as_ref().is_none_or(|c| c.key != key) {
+            let rows = self
+                .chats
+                .get(self.chat)
+                .map(|chat| build_rows(chat.day(self.date), width))
+                .unwrap_or_default();
+            self.wrap_cache = Some(WrapCache { key, rows });
         }
-        self.cached_lines()
+        self.cached_rows()
     }
 }
 
@@ -485,10 +631,10 @@ mod tests {
     }
 
     #[test]
-    fn starts_on_loudest_day_of_latest_year_with_focus_on_days() {
+    fn starts_on_loudest_day_of_latest_year_reading_messages() {
         let app = App::new(fixture_chats());
         assert_eq!(app.chat, 0);
-        assert_eq!(app.focus, Column::Days);
+        assert_eq!(app.focus, Column::Preview);
         assert_eq!(app.date, d(2022, 8, 12));
         assert_eq!(app.scroll, 0);
         assert!(app.notice.is_none());
@@ -497,34 +643,35 @@ mod tests {
     #[test]
     fn handles_empty_chats_without_panicking() {
         let mut app = App::new(vec![]);
-        assert_eq!(app.focus, Column::Days);
+        assert_eq!(app.focus, Column::Preview);
         assert_eq!(app.key(key(KeyCode::Down)), Action::None);
         assert_eq!(app.key(key(KeyCode::Up)), Action::None);
         assert_eq!(app.key(key(KeyCode::Char('g'))), Action::None);
 
         let empty_chat = make_chat("Empty", &[], vec![]);
         let mut app2 = App::new(vec![empty_chat]);
-        assert_eq!(app2.focus, Column::Days);
+        assert_eq!(app2.focus, Column::Preview);
         assert_eq!(app2.key(key(KeyCode::Down)), Action::None);
     }
 
     #[test]
-    fn left_right_and_hl_move_focus_and_stop_at_ends() {
+    fn left_right_and_letter_keys_move_focus_and_stop_at_ends() {
         let mut app = App::new(fixture_chats());
+        app.key(key(KeyCode::Char('f')));
         assert_eq!(app.focus, Column::Days);
 
         app.key(key(KeyCode::Right));
         assert_eq!(app.focus, Column::Preview);
-        app.key(key(KeyCode::Char('l')));
+        app.key(key(KeyCode::Char('j')));
         assert_eq!(app.focus, Column::Preview);
 
         app.key(key(KeyCode::Left));
         assert_eq!(app.focus, Column::Days);
-        app.key(key(KeyCode::Char('h')));
+        app.key(key(KeyCode::Char('f')));
         assert_eq!(app.focus, Column::Months);
         app.key(key(KeyCode::Left));
         assert_eq!(app.focus, Column::Years);
-        app.key(key(KeyCode::Char('h')));
+        app.key(key(KeyCode::Char('f')));
         assert_eq!(app.focus, Column::Chats);
         app.key(key(KeyCode::Left));
         assert_eq!(app.focus, Column::Chats);
@@ -547,7 +694,7 @@ mod tests {
         assert_eq!(app.scroll, 3, "no-op move should not reset scroll");
 
         // Switch to 2022-09-05 (2021-09-05 has NO messages), then move up to 2021 -> loudest day 2021-05-03.
-        app.key(key(KeyCode::Char('j')));
+        app.key(key(KeyCode::Char('d')));
         assert_eq!(app.date, d(2022, 8, 12));
         app.date = d(2022, 9, 5);
         app.scroll = 5;
@@ -573,7 +720,7 @@ mod tests {
         assert_eq!(app.scroll, 0);
 
         // Move to Oct (empty month -> 2022-10-01).
-        app.key(key(KeyCode::Char('j')));
+        app.key(key(KeyCode::Char('d')));
         assert_eq!(app.date, d(2022, 10, 1));
 
         // Clamp at Dec and Jan.
@@ -636,7 +783,7 @@ mod tests {
         app.focus = Column::Preview;
         app.key(key(KeyCode::Down));
         assert_eq!(app.scroll, 1);
-        app.key(key(KeyCode::Char('j')));
+        app.key(key(KeyCode::Char('d')));
         assert_eq!(app.scroll, 2);
         app.key(key(KeyCode::Up));
         assert_eq!(app.scroll, 1);
@@ -667,9 +814,13 @@ mod tests {
     #[test]
     fn quit_song_and_repeat_actions() {
         let mut app = App::new(fixture_chats());
+        app.focus = Column::Days;
         assert_eq!(app.key(key(KeyCode::Char(' '))), Action::ToggleSong);
         assert_eq!(app.key(key(KeyCode::Char('q'))), Action::Quit);
+        assert_eq!(app.key(key(KeyCode::Esc)), Action::None);
+        assert_eq!(app.focus, Column::Preview, "Esc closes the list first");
         assert_eq!(app.key(key(KeyCode::Esc)), Action::Quit);
+        app.focus = Column::Days;
         assert_eq!(
             app.key(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Action::Quit
@@ -684,6 +835,7 @@ mod tests {
     #[test]
     fn ignores_key_release_and_clears_notice_on_press() {
         let mut app = App::new(fixture_chats());
+        app.focus = Column::Days;
         app.notice = Some("dates read as day/month, change with --dates".into());
 
         // Release must be ignored completely and preserve notice.
@@ -720,20 +872,81 @@ mod tests {
         assert_eq!(multi, vec!["hello", "world", "second", "line"]);
 
         let mut app = App::new(fixture_chats());
-        let first_len = app.wrapped_lines(20).len();
-        let first_ptr = app.wrapped_lines(20).as_ptr();
-        assert_eq!(app.wrapped_lines(20).len(), first_len);
+        let first_len = app.rows(20).len();
+        let first_ptr = app.rows(20).as_ptr();
+        assert_eq!(app.rows(20).len(), first_len);
         assert_eq!(
-            app.wrapped_lines(20).as_ptr(),
+            app.rows(20).as_ptr(),
             first_ptr,
             "same chat/date/width must hit cache"
         );
 
-        let _ = app.wrapped_lines(5);
+        let _ = app.rows(5);
         assert_ne!(
-            app.wrapped_lines(5).len(),
+            app.rows(5).len(),
             first_len,
             "different width must recompute"
         );
+    }
+
+    #[test]
+    fn scrolling_past_either_end_moves_between_days_with_messages() {
+        let mut app = App::new(fixture_chats());
+        app.fit_scroll(10, 5);
+        app.scroll = 5;
+        app.key(key(KeyCode::Down));
+        assert_eq!((app.date, app.scroll), (d(2022, 9, 5), 0));
+
+        app.fit_scroll(3, 5);
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.date, d(2022, 9, 5), "stops at the last day");
+        app.key(key(KeyCode::Up));
+        assert_eq!(app.date, d(2022, 8, 12));
+        app.fit_scroll(10, 5);
+        assert_eq!(app.scroll, 5, "enters the previous day at its end");
+    }
+
+    #[test]
+    fn clock_rolls_the_short_way_and_settles() {
+        let mut app = App::new(fixture_chats());
+        app.set_clock(NaiveTime::from_hms_opt(23, 50, 0));
+        assert!(!app.animating(), "the first time is shown at once");
+        app.set_clock(NaiveTime::from_hms_opt(0, 30, 0));
+        assert!(app.animating());
+        app.tick(Duration::from_millis(30));
+        let shown = app.clock_minutes().unwrap();
+        assert!(shown > 1430.0 || shown < 30.0, "went the long way: {shown}");
+        for _ in 0..60 {
+            app.tick(Duration::from_millis(30));
+        }
+        assert_eq!(app.clock_minutes(), Some(30.0));
+        assert!(!app.animating());
+    }
+
+    #[test]
+    fn groups_runs_and_marks_attachments() {
+        let msgs = [
+            msg((2022, 1, 1), (9, 0), 0, "a", Kind::Text),
+            msg((2022, 1, 1), (9, 1), 0, "b", Kind::Text),
+            msg(
+                (2022, 1, 1),
+                (9, 30),
+                0,
+                "IMG-1.jpg (file attached)",
+                Kind::Media,
+            ),
+            msg((2022, 1, 1), (9, 30), 1, "<Media omitted>", Kind::Media),
+        ];
+        let rows = build_rows(&msgs, 80);
+        let names = rows.iter().filter(|r| r.kind == RowKind::Name).count();
+        assert_eq!(names, 3);
+        let texts: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RowKind::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["a", "b", "▣ IMG-1.jpg", "▣ Media omitted"]);
     }
 }

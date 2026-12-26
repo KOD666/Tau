@@ -210,7 +210,7 @@ fn run_loop(
                         prev_year = year;
                         dirty = true;
                     }
-                    Action::None => {
+                    Action::None | Action::Open | Action::Sides => {
                         let year = app.date.year();
                         if year != prev_year {
                             prev_year = year;

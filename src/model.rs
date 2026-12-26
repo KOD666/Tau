@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 
 use chrono::{Datelike, NaiveDate};
 
@@ -9,6 +9,8 @@ use crate::parse::{Kind, Message, Parsed};
 pub struct Chat {
     pub name: String,
     pub people: Vec<String>,
+    /// The sender: whoever's messages sit on the right. Everyone else is a receiver.
+    pub me: Option<u16>,
     messages: Vec<Message>,
     day_ranges: BTreeMap<NaiveDate, Range<usize>>,
 }
@@ -31,9 +33,23 @@ impl Chat {
         Chat {
             name,
             people: p.people,
+            me: None,
             messages: p.messages,
             day_ranges,
         }
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    pub fn next_day(&self, date: NaiveDate) -> Option<NaiveDate> {
+        let after = (Bound::Excluded(date), Bound::Unbounded);
+        self.day_ranges.range(after).next().map(|(&d, _)| d)
+    }
+
+    pub fn prev_day(&self, date: NaiveDate) -> Option<NaiveDate> {
+        self.day_ranges.range(..date).next_back().map(|(&d, _)| d)
     }
 
     pub fn years(&self) -> Vec<(i32, usize)> {

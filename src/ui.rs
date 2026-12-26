@@ -4,54 +4,37 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Column};
+use crate::app::{App, Column, RowKind};
 use crate::model::Chat;
 use crate::parse::Kind;
 use crate::theme::Theme;
-
-const CHATS_W: u16 = 17;
-const YEARS_W: u16 = 14;
-const MONTHS_W: u16 = 20;
-const DAYS_W: u16 = 22;
 
 const MONTH_NAMES: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-// 5x7 bitmaps packed into 4 terminal rows using upper/lower half blocks.
-const DIGITS: [[u8; 7]; 10] = [
-    [
-        0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
-    ],
-    [
-        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
-    ],
-    [
-        0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
-    ],
-    [
-        0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
-    ],
-    [
-        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
-    ],
-    [
-        0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110,
-    ],
-    [
-        0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
-    ],
-    [
-        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
-    ],
-    [
-        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
-    ],
-    [
-        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
-    ],
+/// Card beside the messages, and the flatter one above them in narrow windows.
+const CARD_W: u16 = 23;
+const CARD_H: u16 = 10;
+const FLAT_CARD_W: u16 = 42;
+const FLAT_CARD_H: u16 = 4;
+const TIME_W: u16 = 17;
+const DAY_BAR_W: u16 = 21;
+/// Digits drawn with box lines, which terminals join up without gaps.
+const DIGITS: [[&str; 3]; 10] = [
+    ["┏━┓", "┃ ┃", "┗━┛"],
+    [" ╻ ", " ┃ ", " ╹ "],
+    ["╺━┓", "┏━┛", "┗━╸"],
+    ["╺━┓", "╺━┫", "╺━┛"],
+    ["╻ ╻", "┗━┫", "  ╹"],
+    ["┏━╸", "┗━┓", "╺━┛"],
+    ["┏━╸", "┣━┓", "┗━┛"],
+    ["╺━┓", "  ┃", "  ╹"],
+    ["┏━┓", "┣━┫", "┗━┛"],
+    ["┏━┓", "┗━┫", "╺━┛"],
 ];
 
 pub struct SongView<'a> {
@@ -80,18 +63,6 @@ fn weekday_short(wd: chrono::Weekday) -> &'static str {
     }
 }
 
-fn weekday_full(wd: chrono::Weekday) -> &'static str {
-    match wd {
-        chrono::Weekday::Mon => "Monday",
-        chrono::Weekday::Tue => "Tuesday",
-        chrono::Weekday::Wed => "Wednesday",
-        chrono::Weekday::Thu => "Thursday",
-        chrono::Weekday::Fri => "Friday",
-        chrono::Weekday::Sat => "Saturday",
-        chrono::Weekday::Sun => "Sunday",
-    }
-}
-
 fn truncate_to_width(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
@@ -109,7 +80,7 @@ fn truncate_to_width(s: &str, max_width: usize) -> String {
     out
 }
 
-fn truncate_ellipsis(s: &str, max_width: usize) -> String {
+pub(crate) fn truncate_ellipsis(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
@@ -124,6 +95,16 @@ fn truncate_ellipsis(s: &str, max_width: usize) -> String {
     out
 }
 
+/// Keeps the end of the text, which is the part being typed.
+pub(crate) fn truncate_start(s: &str, max_width: usize) -> String {
+    if s.width() <= max_width {
+        return s.to_string();
+    }
+    let mut tail = s.chars();
+    while tail.as_str().width() >= max_width.max(1) && tail.next().is_some() {}
+    format!("…{}", tail.as_str())
+}
+
 fn scroll_window(selected: usize, total: usize, visible: usize) -> usize {
     if visible == 0 || total <= visible {
         return 0;
@@ -131,35 +112,6 @@ fn scroll_window(selected: usize, total: usize, visible: usize) -> usize {
     selected
         .saturating_sub(visible.saturating_sub(1) / 2)
         .min(total.saturating_sub(visible))
-}
-
-fn col_width(col: Column) -> u16 {
-    match col {
-        Column::Chats => CHATS_W,
-        Column::Years => YEARS_W,
-        Column::Months => MONTHS_W,
-        Column::Days => DAYS_W,
-        Column::Preview => 0,
-    }
-}
-
-fn visible_columns(width: u16, focus: Column) -> &'static [Column] {
-    if width >= 120 {
-        &[
-            Column::Chats,
-            Column::Years,
-            Column::Months,
-            Column::Days,
-            Column::Preview,
-        ]
-    } else {
-        match focus {
-            Column::Chats | Column::Years => &[Column::Chats, Column::Years, Column::Preview],
-            Column::Months => &[Column::Years, Column::Months, Column::Preview],
-            Column::Days => &[Column::Months, Column::Days, Column::Preview],
-            Column::Preview => &[Column::Days, Column::Preview],
-        }
-    }
 }
 
 fn fmt_mmss(secs: f64) -> String {
@@ -173,11 +125,11 @@ fn fmt_mmss(secs: f64) -> String {
     format!("{mins:02}:{rem:02}")
 }
 
-fn person_color(theme: &Theme, who: u16) -> Color {
+pub(crate) fn person_color(theme: &Theme, who: u16) -> Color {
     theme.people[usize::from(who) % theme.people.len()]
 }
 
-fn render_line(buf: &mut Buffer, rect: Rect, line: Line<'_>) {
+pub(crate) fn render_line(buf: &mut Buffer, rect: Rect, line: Line<'_>) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
@@ -194,69 +146,382 @@ fn fill_bg(buf: &mut Buffer, rect: Rect, bg: Color) {
     }
 }
 
+/// Outer frame with a top bar and a bottom bar, as `(top, body, bottom)`.
+/// Draws a hint and returns `None` when the window is too small to use.
+pub(crate) fn draw_frame(
+    buf: &mut Buffer,
+    area: Rect,
+    theme: &Theme,
+) -> Option<(Rect, Rect, Rect)> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    if area.width < 80 || area.height < 20 {
+        draw_too_small(buf, area, theme);
+        return None;
+    }
+    let style = Style::default().fg(theme.line);
+    draw_box(buf, area, style);
+    for y in [area.y + 2, area.bottom() - 3] {
+        for x in area.x + 1..area.right() - 1 {
+            buf[(x, y)].set_symbol("─").set_style(style);
+        }
+        buf[(area.x, y)].set_symbol("├").set_style(style);
+        buf[(area.right() - 1, y)].set_symbol("┤").set_style(style);
+    }
+    Some((
+        Rect::new(area.x + 2, area.y + 1, area.width - 4, 1),
+        Rect::new(area.x + 2, area.y + 3, area.width - 4, area.height - 6),
+        Rect::new(area.x + 2, area.bottom() - 2, area.width - 4, 1),
+    ))
+}
+
+/// Rounded box that also clears whatever was drawn under it.
+pub(crate) fn draw_box(buf: &mut Buffer, rect: Rect, border: Style) {
+    Clear.render(rect, buf);
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .render(rect, buf);
+}
+
 pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>) {
     let area = f.area();
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-
-    if area.width < 80 || area.height < 20 {
-        draw_too_small(f.buffer_mut(), area, theme);
-        return;
-    }
-
     let buf = f.buffer_mut();
+    let Some((top, body, bottom)) = draw_frame(buf, area, theme) else {
+        return;
+    };
 
-    // Vertical slices: header (row 0), rule (row 1), body, footer (last row).
-    let header_rect = Rect::new(area.x, area.y, area.width, 1);
-    let rule_y = area.y.saturating_add(1);
-    let footer_y = area.y.saturating_add(area.height.saturating_sub(1));
-    let footer_rect = Rect::new(area.x, footer_y, area.width, 1);
-    let body_y = area.y.saturating_add(2);
-    let body_h = footer_y.saturating_sub(body_y);
+    // The card sits beside the messages when there's room, above them when there isn't,
+    // and shrinks to one line in short windows.
+    let wide = body.width >= CARD_W + 66;
+    let (card_w, card_h) = if wide {
+        (CARD_W, CARD_H)
+    } else if body.height >= 16 {
+        (FLAT_CARD_W, FLAT_CARD_H)
+    } else {
+        (body.width, 1)
+    };
+    let card = Rect::new(body.x, body.y, card_w, card_h);
+    let messages = if wide {
+        Rect::new(
+            card.right() + 3,
+            body.y,
+            body.width - card.width - 3,
+            body.height,
+        )
+    } else {
+        Rect::new(body.x, card.bottom(), body.width, body.height - card_h)
+    };
+    draw_messages(buf, messages, area, app, theme);
+    draw_card(buf, card, app, theme);
 
-    draw_header(buf, header_rect, app, theme);
-    draw_footer(buf, footer_rect, app, theme);
-
-    // Draw horizontal rule under header.
-    let rule_style = Style::default().fg(theme.line);
-    for x in area.x..area.x.saturating_add(area.width) {
-        buf[(x, rule_y)].set_symbol("─").set_style(rule_style);
+    if app.info {
+        draw_info(buf, card, body, app, theme);
     }
+    draw_topbar(buf, top, body, app, theme, song);
+    draw_footer(buf, bottom, app, theme);
+}
 
-    if body_h == 0 {
+fn draw_messages(buf: &mut Buffer, rect: Rect, area: Rect, app: &mut App, theme: &Theme) {
+    let visible = usize::from(rect.height);
+    let total = app.rows(usize::from(rect.width)).len();
+    app.fit_scroll(total, visible);
+    let max_scroll = total.saturating_sub(visible);
+
+    // The clock follows a point that slides from the first line on screen to the last as
+    // you scroll, so it covers the whole day.
+    let point = app.scroll
+        + (visible.saturating_sub(1) * app.scroll)
+            .checked_div(max_scroll)
+            .unwrap_or(0);
+    let current = app.cached_rows().get(point).map(|r| r.msg_index);
+    let time = app.chats.get(app.chat).and_then(|c| {
+        let msg = c.day(app.date).get(current?)?;
+        Some(msg.at.time())
+    });
+    app.set_clock(time);
+
+    let muted = Style::default().fg(theme.muted);
+    let Some(chat) = app.chats.get(app.chat) else {
+        return;
+    };
+    let msgs = chat.day(app.date);
+    if msgs.is_empty() {
+        let y = rect.y + rect.height / 2;
+        let text = "no messages on this day";
+        let x = rect.x + rect.width.saturating_sub(text.width() as u16) / 2;
+        render_line(
+            buf,
+            Rect::new(x, y, rect.right() - x, 1),
+            Line::from(Span::styled(text, muted)),
+        );
         return;
     }
 
-    let cols = visible_columns(area.width, app.focus);
-    let mut x = area.x;
-    let right = area.x.saturating_add(area.width);
-
-    for (i, &col) in cols.iter().enumerate() {
-        let is_last = i + 1 == cols.len();
-        let w = if is_last || col == Column::Preview {
-            right.saturating_sub(x)
-        } else {
-            col_width(col).min(right.saturating_sub(x))
+    for (y, row) in (rect.y..rect.bottom()).zip(app.cached_rows().iter().skip(app.scroll)) {
+        let Some(msg) = msgs.get(row.msg_index) else {
+            continue;
         };
-        let col_rect = Rect::new(x, body_y, w, body_h);
-
-        match col {
-            Column::Chats => draw_chats(buf, col_rect, app, theme),
-            Column::Years => draw_years(buf, col_rect, app, theme),
-            Column::Months => draw_months(buf, col_rect, app, theme),
-            Column::Days => draw_days(buf, col_rect, app, theme),
-            Column::Preview => draw_preview(buf, col_rect, area.height, app, theme, song),
-        }
-
-        x = x.saturating_add(w);
-        if !is_last && x < right {
-            buf[(x, rule_y)].set_symbol("┬").set_style(rule_style);
-            for y in body_y..body_y.saturating_add(body_h) {
-                buf[(x, y)].set_symbol("│").set_style(rule_style);
+        let mine = chat.me == Some(msg.who);
+        let color = Style::default().fg(person_color(theme, msg.who));
+        match &row.kind {
+            RowKind::Gap => {}
+            RowKind::Name => {
+                let name = chat.people.get(usize::from(msg.who));
+                let name = truncate_ellipsis(name.map_or("?", String::as_str), 30);
+                let time = msg.at.format("%H:%M").to_string();
+                let name_w = name.width() as u16;
+                let name = Span::styled(name, color.add_modifier(Modifier::BOLD));
+                if mine {
+                    let w = (name_w + 7).min(rect.width);
+                    let at = Rect::new(rect.right() - w, y, w, 1);
+                    let time = Span::styled(format!("{time}  "), muted);
+                    render_line(buf, at, Line::from(vec![time, name]));
+                } else {
+                    let time = Span::styled(format!("  {time}"), muted);
+                    let at = Rect::new(rect.x, y, rect.width, 1);
+                    render_line(buf, at, Line::from(vec![name, time]));
+                }
             }
-            x = x.saturating_add(1);
+            RowKind::Text { text, block_w } => {
+                let style = match msg.kind {
+                    Kind::Text => Style::default().fg(theme.ink),
+                    Kind::Media => muted.add_modifier(Modifier::ITALIC),
+                };
+                // A heavier bar marks the message the clock is showing.
+                let bar = if current == Some(row.msg_index) {
+                    "┃"
+                } else {
+                    "│"
+                };
+                let room = rect.width.saturating_sub(2);
+                let w = (*block_w as u16).min(room);
+                let (bar_x, text_x) = if mine {
+                    (rect.right() - 1, rect.right() - 2 - w)
+                } else {
+                    (rect.x, rect.x + 2)
+                };
+                buf[(bar_x, y)].set_symbol(bar).set_style(color);
+                render_line(
+                    buf,
+                    Rect::new(text_x, y, w, 1),
+                    Line::from(Span::styled(text.as_str(), style)),
+                );
+            }
         }
+    }
+
+    // Position in the day, drawn on the frame's right edge.
+    let track = usize::from(area.height - 6);
+    let thumb = (visible * track / total.max(1)).clamp(1, track);
+    if let Some(offset) = ((track - thumb) * app.scroll).checked_div(max_scroll) {
+        for y in offset..offset + thumb {
+            buf[(area.right() - 1, area.y + 3 + y as u16)]
+                .set_symbol("┃")
+                .set_style(Style::default().fg(theme.accent));
+        }
+    }
+}
+
+/// Time and date of the message being read.
+fn draw_card(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
+    let accent = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let bold = Style::default().fg(theme.ink).add_modifier(Modifier::BOLD);
+    let minutes = app.clock_minutes();
+    let time = minutes.map_or("--:--".into(), |m| {
+        let m = m as u32;
+        format!("{:02}:{:02}", m / 60, m % 60)
+    });
+    let day = app.date;
+    let date = Span::styled(
+        format!(
+            "{} {:02} {} {}",
+            weekday_short(day.weekday()),
+            day.day(),
+            month_short(day.month()),
+            day.year()
+        ),
+        bold,
+    );
+    if rect.height < FLAT_CARD_H {
+        let time = Span::styled(time, accent);
+        render_line(buf, rect, Line::from(vec![time, Span::raw("  "), date]));
+        return;
+    }
+
+    let count = app.chats.get(app.chat).map_or(0, |c| c.day(day).len());
+    let plural = if count == 1 { "" } else { "s" };
+    let count = Span::styled(
+        format!("{count} message{plural}"),
+        Style::default().fg(theme.muted),
+    );
+    let row = |x: u16, y: u16| Rect::new(x, y, DAY_BAR_W, 1);
+    if rect.height == CARD_H {
+        let (x, y) = (rect.x + 1, rect.y + 1);
+        draw_big_time(buf, x + (DAY_BAR_W - TIME_W) / 2, y, &time, accent);
+        for (y, span) in [(y + 4, date), (y + 5, count)] {
+            let pad = DAY_BAR_W.saturating_sub(span.width() as u16) / 2;
+            render_line(buf, row(x + pad, y), Line::from(span));
+        }
+        draw_day_bar(buf, row(x, y + 7), minutes, theme);
+    } else {
+        let (x, y) = (rect.x, rect.y);
+        draw_big_time(buf, x, y, &time, accent);
+        let x = x + TIME_W + 4;
+        render_line(buf, row(x, y), Line::from(date));
+        render_line(buf, row(x, y + 1), Line::from(count));
+        draw_day_bar(buf, row(x, y + 2), minutes, theme);
+    }
+}
+
+fn draw_big_time(buf: &mut Buffer, x: u16, y: u16, time: &str, style: Style) {
+    for row in [0, 1, 2] {
+        let glyphs: Vec<&str> = time
+            .chars()
+            .map(|ch| match ch.to_digit(10) {
+                Some(d) => DIGITS[d as usize][row],
+                None if row != 1 => [" ", "   "][usize::from(ch == '-')],
+                None if ch == ':' => ":",
+                None => "╺━╸",
+            })
+            .collect();
+        render_line(
+            buf,
+            Rect::new(x, y + row as u16, TIME_W, 1),
+            Line::from(Span::styled(glyphs.join(" "), style)),
+        );
+    }
+}
+
+/// Where the time falls between midnight and midnight.
+fn draw_day_bar(buf: &mut Buffer, rect: Rect, minutes: Option<f64>, theme: &Theme) {
+    let muted = Style::default().fg(theme.muted);
+    let line = Style::default().fg(theme.line);
+    let track = usize::from(rect.width) - 5;
+    let mut spans = vec![Span::styled("0 ", muted)];
+    if let Some(minutes) = minutes {
+        let at = ((minutes / 1440.0 * track as f64) as usize).min(track - 1);
+        let accent = Style::default().fg(theme.accent);
+        spans.push(Span::styled("━".repeat(at), accent));
+        spans.push(Span::styled("●", accent));
+        spans.push(Span::styled("─".repeat(track - at - 1), line));
+    } else {
+        spans.push(Span::styled("─".repeat(track), line));
+    }
+    spans.push(Span::styled(" 24", muted));
+    render_line(buf, rect, Line::from(spans));
+}
+
+/// Who talked and what happened on this date in earlier years, on request.
+fn draw_info(buf: &mut Buffer, card: Rect, body: Rect, app: &App, theme: &Theme) {
+    let Some(chat) = app.chats.get(app.chat) else {
+        return;
+    };
+    let shares = chat.shares(app.date).len().clamp(1, 4) as u16;
+    let past = chat.on_this_day(app.date).len().clamp(1, 2) as u16;
+    let height = (shares + past + 6).min(body.bottom() - card.bottom());
+    let rect = Rect::new(card.x, card.bottom(), 46.min(body.width), height);
+    draw_box(buf, rect, Style::default().fg(theme.line));
+    let inner = Rect::new(rect.x + 2, rect.y, rect.width - 4, rect.height - 1);
+    let who = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        (shares + 2).min(inner.height),
+    );
+    draw_who_talked(buf, who, chat, app.date, theme);
+    let rest = Rect::new(
+        inner.x,
+        who.bottom(),
+        inner.width,
+        inner.bottom() - who.bottom(),
+    );
+    draw_on_this_day(buf, rest, chat, app.date, theme);
+}
+
+/// Chat, year, month and day. The focused one drops its list over the messages.
+fn draw_topbar(
+    buf: &mut Buffer,
+    rect: Rect,
+    body: Rect,
+    app: &App,
+    theme: &Theme,
+    song: Option<&SongView>,
+) {
+    let accent = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    render_line(buf, rect, Line::from(Span::styled("tau", accent)));
+
+    let chat_name = app.chats.get(app.chat).map_or("no chat", |c| &c.name);
+    let date = app.date;
+    let segments = [
+        (Column::Chats, truncate_ellipsis(chat_name, 22)),
+        (Column::Years, date.year().to_string()),
+        (Column::Months, month_short(date.month()).to_string()),
+        (
+            Column::Days,
+            format!("{:02} {}", date.day(), weekday_short(date.weekday())),
+        ),
+    ];
+    let mut x = rect.x + 5;
+    for (column, label) in segments {
+        let focused = app.focus == column;
+        let text = format!(" {label} ▾ ");
+        let w = text.width() as u16;
+        let (bg, style) = selection_style(focused, focused, theme);
+        let at = Rect::new(x, rect.y, w, 1);
+        if let Some(bg) = bg {
+            fill_bg(buf, at, bg);
+        }
+        render_line(buf, at, Line::from(Span::styled(text, style)));
+        if focused {
+            draw_dropdown(buf, x, body, column, app, theme);
+        }
+        x += w + 1;
+    }
+
+    let room = rect.right().saturating_sub(x + 1);
+    let right = Rect::new(rect.right() - room, rect.y, room, 1);
+    if let Some(song) = song {
+        draw_song_line(buf, right, song, theme);
+    } else {
+        let badge = "read-only, offline";
+        let w = badge.width() as u16;
+        if room >= w {
+            render_line(
+                buf,
+                Rect::new(rect.right() - w, rect.y, w, 1),
+                Line::from(Span::styled(badge, Style::default().fg(theme.muted))),
+            );
+        }
+    }
+}
+
+fn draw_dropdown(buf: &mut Buffer, x: u16, body: Rect, column: Column, app: &App, theme: &Theme) {
+    let chat = app.chats.get(app.chat);
+    let (width, items) = match column {
+        Column::Chats => (30, app.chats.len()),
+        Column::Years => (18, chat.map_or(0, |c| c.years().len())),
+        Column::Months => (24, 12),
+        Column::Days => (22, 31),
+        Column::Preview => return,
+    };
+    // Borders and the list's own heading take three rows.
+    let height = (items as u16).saturating_add(3).min(body.height);
+    let x = x.min(body.right().saturating_sub(width));
+    let rect = Rect::new(x, body.y, width, height);
+    draw_box(buf, rect, Style::default().fg(theme.accent));
+    let inner = Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
+    match column {
+        Column::Chats => draw_chats(buf, inner, app, theme),
+        Column::Years => draw_years(buf, inner, app, theme),
+        Column::Months => draw_months(buf, inner, app, theme),
+        Column::Days => draw_days(buf, inner, app, theme),
+        Column::Preview => {}
     }
 }
 
@@ -280,43 +545,26 @@ fn draw_too_small(buf: &mut Buffer, area: Rect, theme: &Theme) {
     );
 }
 
-fn draw_header(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
-    let badge = "read-only, offline";
-    let badge_w = badge.width();
-    let title = "tau";
-    let chat_name = app.chats.get(app.chat).map_or("—", |c| c.name.as_str());
-    let path = format!(
-        "{chat_name} / {} / {} / {:02}",
-        app.date.year(),
-        month_short(app.date.month()),
-        app.date.day()
-    );
-
-    let left_prefix_w = title.width() + 2;
-    let max_path_w = usize::from(rect.width).saturating_sub(left_prefix_w + badge_w + 2);
-    let path_shown = truncate_ellipsis(&path, max_path_w);
-
-    let left_line = Line::from(vec![
-        Span::styled(
-            title,
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(path_shown, Style::default().fg(theme.ink)),
-    ]);
-    render_line(buf, rect, left_line);
-
-    if usize::from(rect.width) >= badge_w {
-        let bx = rect.right().saturating_sub(badge_w as u16);
-        let badge_rect = Rect::new(bx, rect.y, badge_w as u16, 1);
-        render_line(
-            buf,
-            badge_rect,
-            Line::from(Span::styled(badge, Style::default().fg(theme.muted))),
-        );
+/// Key hints, dropping whole hints from the end when the bar is narrow.
+pub(crate) fn draw_keys(buf: &mut Buffer, rect: Rect, items: &[(&str, &str)], theme: &Theme) {
+    let key_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (key, what) in items {
+        let w = key.width() + what.width() + 1;
+        if used + w > usize::from(rect.width) {
+            break;
+        }
+        spans.push(Span::styled(key.to_string(), key_style));
+        spans.push(Span::styled(
+            format!(" {what}   "),
+            Style::default().fg(theme.muted),
+        ));
+        used += w + 3;
     }
+    render_line(buf, rect, Line::from(spans));
 }
 
 fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
@@ -329,41 +577,28 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
         );
         return;
     }
-
-    let items = [
-        ("←→", " column  "),
-        ("↑↓", " move/scroll  "),
-        ("PgUp/PgDn", " scroll  "),
-        ("g", " loudest  "),
-        ("space", " song  "),
-        ("q", " quit"),
-    ];
-    let key_style = Style::default()
-        .fg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    let desc_style = Style::default().fg(theme.muted);
-
-    let mut remaining = usize::from(rect.width);
-    let mut spans = Vec::new();
-    for (k, desc) in items {
-        let kw = k.width();
-        if kw > remaining {
-            break;
-        }
-        spans.push(Span::styled(k, key_style));
-        remaining -= kw;
-
-        let shown_desc = truncate_to_width(desc, remaining);
-        let dw = shown_desc.width();
-        if dw > 0 {
-            spans.push(Span::styled(shown_desc, desc_style));
-            remaining -= dw;
-        }
-        if remaining == 0 {
-            break;
-        }
-    }
-    render_line(buf, rect, Line::from(spans));
+    // Most useful first: narrow windows cut from the end.
+    let (vertical, leave) = if app.focus == Column::Preview {
+        ("scroll", ("q", "quit"))
+    } else {
+        ("choose", ("esc", "close"))
+    };
+    draw_keys(
+        buf,
+        rect,
+        &[
+            ("←→ f/j", "left/right"),
+            ("↑↓ k/d", vertical),
+            leave,
+            ("o", "open"),
+            ("s", "sides"),
+            ("i", "info"),
+            ("g", "busiest day"),
+            ("space", "song"),
+            ("PgUp/PgDn", "page"),
+        ],
+        theme,
+    );
 }
 
 fn draw_col_header(buf: &mut Buffer, rect: Rect, label: &str, focused: bool, theme: &Theme) {
@@ -607,330 +842,6 @@ fn draw_days(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
     }
 }
 
-fn draw_big_day(buf: &mut Buffer, rect: Rect, day: u32, theme: &Theme) -> u16 {
-    let text = day.to_string();
-    let style = Style::default().fg(theme.accent);
-    let mut x = rect.x;
-    for (idx, ch) in text.chars().enumerate() {
-        let Some(d) = ch.to_digit(10) else {
-            continue;
-        };
-        let glyph = DIGITS[d as usize];
-        if idx > 0 {
-            x = x.saturating_add(1);
-        }
-        for row in 0..4usize {
-            let y = rect.y.saturating_add(row as u16);
-            if y >= rect.bottom() {
-                break;
-            }
-            let top = glyph[row * 2];
-            let bot = if row * 2 + 1 < 7 {
-                glyph[row * 2 + 1]
-            } else {
-                0
-            };
-            for col in 0..5u16 {
-                let cx = x.saturating_add(col);
-                if cx >= rect.right() {
-                    break;
-                }
-                let mask = 1u8 << (4 - col);
-                let sym = match (top & mask != 0, bot & mask != 0) {
-                    (true, true) => "█",
-                    (true, false) => "▀",
-                    (false, true) => "▄",
-                    (false, false) => " ",
-                };
-                buf[(cx, y)].set_symbol(sym).set_style(style);
-            }
-        }
-        x = x.saturating_add(5);
-    }
-    x.saturating_sub(rect.x)
-}
-
-fn draw_preview(
-    buf: &mut Buffer,
-    rect: Rect,
-    term_height: u16,
-    app: &mut App,
-    theme: &Theme,
-    song: Option<&SongView>,
-) {
-    if rect.width < 4 || rect.height == 0 {
-        app.set_preview_rows(0);
-        return;
-    }
-
-    let inner = Rect::new(
-        rect.x.saturating_add(1),
-        rect.y,
-        rect.width.saturating_sub(2),
-        rect.height,
-    );
-    let inner_w = usize::from(inner.width);
-
-    let chat_snapshot_idx = app.chat;
-    let date = app.date;
-    let msg_count = app
-        .chats
-        .get(chat_snapshot_idx)
-        .map_or(0, |c| c.day(date).len());
-
-    // 1. Block day number + metadata (4 rows).
-    let digits_h = rect.height.min(4);
-    let digits_w = draw_big_day(
-        buf,
-        Rect::new(inner.x, inner.y, inner.width, digits_h),
-        date.day(),
-        theme,
-    );
-    let meta_x = inner.x.saturating_add(digits_w.saturating_add(2));
-    if meta_x < inner.right() {
-        let meta_w = inner.right().saturating_sub(meta_x);
-        let meta_rect = |row: u16| Rect::new(meta_x, inner.y.saturating_add(row), meta_w, 1);
-        render_line(
-            buf,
-            meta_rect(0),
-            Line::from(Span::styled(
-                weekday_full(date.weekday()),
-                Style::default().fg(theme.ink).add_modifier(Modifier::BOLD),
-            )),
-        );
-        if digits_h > 1 {
-            render_line(
-                buf,
-                meta_rect(1),
-                Line::from(Span::styled(
-                    format!("{} {}", month_short(date.month()), date.year()),
-                    Style::default().fg(theme.muted),
-                )),
-            );
-        }
-        if digits_h > 2 {
-            let count_label = if msg_count == 1 {
-                "1 message".to_string()
-            } else {
-                format!("{msg_count} messages")
-            };
-            let count_color = if msg_count > 0 {
-                theme.heat(1.0)
-            } else {
-                theme.muted
-            };
-            render_line(
-                buf,
-                meta_rect(2),
-                Line::from(Span::styled(count_label, Style::default().fg(count_color))),
-            );
-        }
-    }
-
-    // Reserve bottom sections.
-    let show_who = term_height >= 26;
-    let show_otd = term_height >= 32;
-
-    let song_rows = if song.is_some() { 2u16 } else { 0 };
-    let shares_len = if show_who {
-        app.chats
-            .get(chat_snapshot_idx)
-            .map_or(0, |c| c.shares(date).len().min(4))
-            .max(1) as u16
-    } else {
-        0
-    };
-    let who_rows = if show_who { 2 + shares_len } else { 0 };
-    let otd_len = if show_otd {
-        app.chats
-            .get(chat_snapshot_idx)
-            .map_or(0, |c| c.on_this_day(date).len().min(2))
-            .max(1) as u16
-    } else {
-        0
-    };
-    let otd_rows = if show_otd { 2 + otd_len } else { 0 };
-
-    let header_used = digits_h.saturating_add(1).min(inner.height);
-    let avail_after_header = inner.height.saturating_sub(header_used);
-    let mut bottom_used = 0u16;
-    let actual_song_rows = if bottom_used.saturating_add(song_rows) <= avail_after_header {
-        bottom_used = bottom_used.saturating_add(song_rows);
-        song_rows
-    } else {
-        0
-    };
-    let actual_otd_rows = if bottom_used.saturating_add(otd_rows) <= avail_after_header {
-        bottom_used = bottom_used.saturating_add(otd_rows);
-        otd_rows
-    } else {
-        0
-    };
-    let actual_who_rows = if bottom_used.saturating_add(who_rows) <= avail_after_header {
-        bottom_used = bottom_used.saturating_add(who_rows);
-        who_rows
-    } else {
-        0
-    };
-
-    let transcript_y = inner.y.saturating_add(header_used);
-    let transcript_h = inner
-        .height
-        .saturating_sub(header_used.saturating_add(bottom_used));
-    app.set_preview_rows(usize::from(transcript_h));
-
-    // Compute sender column width and text wrap width.
-    let sender_w = {
-        let max_name = app.chats.get(chat_snapshot_idx).map_or(0, |c| {
-            c.day(date)
-                .iter()
-                .filter_map(|m| c.people.get(usize::from(m.who)))
-                .map(|n| n.width())
-                .max()
-                .unwrap_or(0)
-        });
-        let desired = max_name.clamp(4, 12);
-        let max_allowed = inner_w.saturating_sub(15);
-        desired.min(max_allowed)
-    };
-    let prefix_w = 6 + if sender_w > 0 { sender_w + 1 } else { 0 };
-    let text_w = inner_w.saturating_sub(prefix_w).max(1);
-
-    // Build/reuse cached wrapped lines.
-    let total_lines = app.wrapped_lines(text_w).len();
-    let visible_lines = usize::from(transcript_h);
-    let max_scroll = total_lines.saturating_sub(visible_lines);
-    if app.scroll > max_scroll {
-        app.scroll = max_scroll;
-    }
-
-    // Subtle scroll indicator on metadata row 3 when transcript overflows.
-    if digits_h > 3 && total_lines > visible_lines && visible_lines > 0 && meta_x < inner.right() {
-        let meta_w = inner.right().saturating_sub(meta_x);
-        let end = (app.scroll + visible_lines).min(total_lines);
-        let label = format!("{}-{end} of {total_lines} lines", app.scroll + 1);
-        let focus_hint = if app.focus == Column::Preview {
-            " (scroll)"
-        } else {
-            ""
-        };
-        render_line(
-            buf,
-            Rect::new(meta_x, inner.y.saturating_add(3), meta_w, 1),
-            Line::from(Span::styled(
-                format!("{label}{focus_hint}"),
-                Style::default().fg(theme.muted),
-            )),
-        );
-    }
-
-    // 2. Transcript rows.
-    if let Some(chat) = app.chats.get(app.chat) {
-        let day_msgs = chat.day(app.date);
-        if day_msgs.is_empty() {
-            if transcript_h > 0 {
-                render_line(
-                    buf,
-                    Rect::new(inner.x, transcript_y, inner.width, 1),
-                    Line::from(Span::styled(
-                        "no messages on this day",
-                        Style::default().fg(theme.muted),
-                    )),
-                );
-            }
-        } else {
-            let lines = app.cached_lines();
-            for (row, wl) in lines
-                .iter()
-                .skip(app.scroll)
-                .take(visible_lines)
-                .enumerate()
-            {
-                let y = transcript_y.saturating_add(row as u16);
-                let row_rect = Rect::new(inner.x, y, inner.width, 1);
-                let Some(msg) = day_msgs.get(wl.msg_index) else {
-                    continue;
-                };
-                let text_style = match msg.kind {
-                    Kind::Text => Style::default().fg(theme.ink),
-                    Kind::Media => Style::default()
-                        .fg(theme.muted)
-                        .add_modifier(Modifier::ITALIC),
-                };
-
-                if wl.is_first {
-                    let time_str = msg.at.format("%H:%M").to_string();
-                    let raw_name = chat
-                        .people
-                        .get(usize::from(msg.who))
-                        .map_or("?", String::as_str);
-                    let mut spans = vec![Span::styled(
-                        format!("{time_str} "),
-                        Style::default().fg(theme.muted),
-                    )];
-                    if sender_w > 0 {
-                        let name = truncate_ellipsis(raw_name, sender_w);
-                        let pad = sender_w.saturating_sub(name.width());
-                        spans.push(Span::styled(
-                            name,
-                            Style::default()
-                                .fg(person_color(theme, msg.who))
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                        spans.push(Span::raw(" ".repeat(pad + 1)));
-                    }
-                    spans.push(Span::styled(wl.text.as_str(), text_style));
-                    render_line(buf, row_rect, Line::from(spans));
-                } else {
-                    render_line(
-                        buf,
-                        row_rect,
-                        Line::from(vec![
-                            Span::raw(" ".repeat(prefix_w)),
-                            Span::styled(wl.text.as_str(), text_style),
-                        ]),
-                    );
-                }
-            }
-        }
-    }
-
-    // 3. Bottom sections laid out top-to-bottom from transcript end.
-    let mut cur_y = transcript_y.saturating_add(transcript_h);
-    if let Some(chat) = app.chats.get(chat_snapshot_idx) {
-        if actual_who_rows > 0 {
-            draw_who_talked(
-                buf,
-                Rect::new(inner.x, cur_y, inner.width, actual_who_rows),
-                chat,
-                date,
-                theme,
-            );
-            cur_y = cur_y.saturating_add(actual_who_rows);
-        }
-        if actual_otd_rows > 0 {
-            draw_on_this_day(
-                buf,
-                Rect::new(inner.x, cur_y, inner.width, actual_otd_rows),
-                chat,
-                date,
-                theme,
-            );
-            cur_y = cur_y.saturating_add(actual_otd_rows);
-        }
-    }
-    if actual_song_rows > 0
-        && let Some(song) = song
-    {
-        draw_song_line(
-            buf,
-            Rect::new(inner.x, cur_y.saturating_add(1), inner.width, 1),
-            song,
-            theme,
-        );
-    }
-}
-
 fn draw_who_talked(
     buf: &mut Buffer,
     rect: Rect,
@@ -1152,7 +1063,6 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     use super::*;
-    use crate::app::Column;
     use crate::model::Chat;
     use crate::parse::{DateOrder, Kind, Message, Parsed};
     use crate::theme::Theme;
@@ -1242,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn draws_header_path_messages_and_accent_selection_at_132x38() {
+    fn draws_topbar_and_messages_at_132x38() {
         let mut app = sample_app();
         let theme = Theme::fallback();
         let buf = render(132, 38, &mut app, &theme, None);
@@ -1250,7 +1160,7 @@ mod tests {
 
         assert!(text.contains("tau"), "missing title:\n{text}");
         assert!(
-            text.contains("Hostel Gang / 2022 / Sep / 12"),
+            text.contains("Hostel Gang ▾   2022 ▾   Sep ▾   12 Mon ▾"),
             "missing header path:\n{text}"
         );
         assert!(
@@ -1261,67 +1171,82 @@ mod tests {
             text.contains("who ate my maggi"),
             "missing message:\n{text}"
         );
-        assert!(text.contains("<Media omitted>"), "missing media:\n{text}");
-        assert!(text.contains("who talked"), "missing who talked:\n{text}");
-        assert!(text.contains("on this day"), "missing on this day:\n{text}");
-        assert!(
-            text.contains("last year memory"),
-            "missing OTD entry:\n{text}"
-        );
-        assert!(text.contains("chats"), "missing chats column:\n{text}");
-        assert!(text.contains("years"), "missing years column:\n{text}");
-        assert!(text.contains("months"), "missing months column:\n{text}");
-        assert!(text.contains("days"), "missing days column:\n{text}");
-
-        // Verify accent-filled selection exists for active column (Days) and soft for inactive columns.
-        let mut has_accent_bg = false;
-        let mut has_soft_bg = false;
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                let bg = buf[(x, y)].bg;
-                if bg == theme.accent {
-                    has_accent_bg = true;
-                }
-                if bg == theme.soft {
-                    has_soft_bg = true;
-                }
-            }
-        }
-        assert!(has_accent_bg, "expected accent-filled active selection");
-        assert!(has_soft_bg, "expected soft-filled inactive selection");
-
+        assert!(text.contains("▣ Media omitted"), "missing media:\n{text}");
         // Verify background stays transparent (Color::Reset) outside selected rows.
         assert_eq!(buf[(0, 0)].bg, ratatui::style::Color::Reset);
     }
 
     #[test]
-    fn draws_three_part_layout_at_100x30() {
+    fn receiver_is_left_and_sender_is_right() {
         let mut app = sample_app();
-        app.focus = Column::Days;
+        app.chats[0].me = Some(0);
         let theme = Theme::fallback();
-        let buf = render(100, 30, &mut app, &theme, None);
-        let text = buffer_text(&buf);
+        for (w, h) in [(132, 38), (90, 30), (80, 20)] {
+            let buf = render(w, h, &mut app, &theme, None);
+            let text = buffer_text(&buf);
+            let find = |needle: &str| {
+                let row = text.lines().find(|l| l.contains(needle));
+                let row = row.unwrap_or_else(|| panic!("no {needle:?} at {w}x{h}:\n{text}"));
+                (row.find(needle).unwrap(), row.to_string())
+            };
+            let (_, receiver) = find("who ate my maggi");
+            assert!(receiver.contains("┃ who ate my maggi"), "{receiver}");
+            let (_, sender) = find("define your");
+            assert!(
+                sender
+                    .trim_end_matches(['│', '┃'])
+                    .ends_with("define your │ ")
+            );
+        }
+    }
 
-        assert!(
-            !text.contains("chats"),
-            "chats should be hidden at 100 wide"
-        );
-        assert!(
-            !text.contains("years"),
-            "years should be hidden at 100 wide"
-        );
-        assert!(
-            text.contains("months"),
-            "months should be visible when focus=Days"
-        );
-        assert!(
-            text.contains("days"),
-            "days should be visible when focus=Days"
-        );
-        assert!(
-            text.contains("who ate my maggi"),
-            "preview should be visible"
-        );
+    #[test]
+    fn focused_segment_drops_its_list_over_the_messages() {
+        let mut app = sample_app();
+        let theme = Theme::fallback();
+        for (focus, heading, item) in [
+            (Column::Chats, "chats", "Family"),
+            (Column::Years, "years", "2020"),
+            (Column::Months, "months", "Dec"),
+            (Column::Days, "days", "13 Tue"),
+        ] {
+            app.focus = Column::Preview;
+            let closed = buffer_text(&render(100, 40, &mut app, &theme, None));
+            assert!(!closed.contains(heading));
+            app.focus = focus;
+            let buf = render(100, 40, &mut app, &theme, None);
+            let open = buffer_text(&buf);
+            assert!(open.contains(heading) && open.contains(item), "{open}");
+            assert!(buf.content().iter().any(|c| c.bg == theme.accent));
+        }
+    }
+
+    #[test]
+    fn card_shows_date_and_a_time_that_follows_scrolling() {
+        let msgs = (0..60)
+            .map(|i| {
+                msg(
+                    (2022, 9, 12),
+                    (9 + i / 6, 0),
+                    (i % 2) as u16,
+                    "x",
+                    Kind::Text,
+                )
+            })
+            .collect();
+        let mut app = App::new(vec![make_chat("Two", &["A", "B"], msgs)]);
+        let theme = Theme::fallback();
+        let top = buffer_text(&render(120, 30, &mut app, &theme, None));
+        assert!(top.contains("Mon 12 Sep 2022"), "{top}");
+        assert!(top.contains("┏━┓ ┏━┓   ┏━┓ ┏━┓"), "{top}");
+        assert!(top.contains("0 ━━━━━━●───"), "{top}");
+        assert_eq!(app.clock_minutes(), Some(540.0));
+
+        app.scroll = usize::MAX;
+        render(120, 30, &mut app, &theme, None);
+        assert!(app.animating());
+        app.tick(std::time::Duration::from_secs(5));
+        assert_eq!(app.clock_minutes(), Some(1080.0));
     }
 
     #[test]
@@ -1336,31 +1261,19 @@ mod tests {
     }
 
     #[test]
-    fn drops_on_this_day_below_32_and_who_talked_below_26() {
+    fn details_open_on_request() {
         let mut app = sample_app();
         let theme = Theme::fallback();
-
-        let buf_31 = render(120, 31, &mut app, &theme, None);
-        let text_31 = buffer_text(&buf_31);
-        assert!(
-            !text_31.contains("on this day"),
-            "on this day must drop below 32 tall"
-        );
-        assert!(
-            text_31.contains("who talked"),
-            "who talked should stay at 31 tall"
-        );
-
-        let buf_25 = render(120, 25, &mut app, &theme, None);
-        let text_25 = buffer_text(&buf_25);
-        assert!(
-            !text_25.contains("on this day"),
-            "on this day must drop below 26 tall"
-        );
-        assert!(
-            !text_25.contains("who talked"),
-            "who talked must drop below 26 tall"
-        );
+        let closed = buffer_text(&render(120, 38, &mut app, &theme, None));
+        assert!(!closed.contains("who talked"));
+        app.info = true;
+        let open = buffer_text(&render(120, 38, &mut app, &theme, None));
+        for want in ["who talked", "on this day", "last year memory"] {
+            assert!(open.contains(want), "missing {want}:\n{open}");
+        }
+        for (w, h) in [(80, 20), (80, 24), (200, 60)] {
+            render(w, h, &mut app, &theme, None);
+        }
     }
 
     #[test]
@@ -1413,34 +1326,16 @@ mod tests {
         let mut app = App::new(vec![chat]);
         let buf = render(132, 38, &mut app, &theme, None);
 
-        // Every separator column in the body should stay strictly aligned vertically.
-        // At width >= 120: chats(17), sep(17), years(14 -> 18..32), sep(32), months(20 -> 33..53), sep(53), days(22 -> 54..76), sep(76).
-        for sep_x in [17u16, 32, 53, 76] {
-            let mut found = 0;
-            for y in 2..36 {
-                if buf[(sep_x, y)].symbol() == "│" {
-                    found += 1;
-                }
-            }
-            assert!(
-                found >= 30,
-                "separator at x={sep_x} shifted or broke (found {found})"
-            );
+        // Wide characters must not push the frame around.
+        for y in 3..35 {
+            assert_eq!(buf[(0, y)].symbol(), "│");
+            assert_eq!(buf[(131, y)].symbol(), "│");
         }
-
-        // Verify the header path is present and wide characters didn't overflow line widths.
-        let header_line = buffer_row(&buf, 0);
+        let topbar = buffer_row(&buf, 1);
+        assert!(topbar.contains("日本語🎉"), "missing chat name: {topbar:?}");
         assert!(
-            header_line.contains("日本語🎉"),
-            "missing wide chat name in header: {header_line:?}"
-        );
-        assert!(
-            header_line.width() <= buf.area.width as usize,
-            "header overflowed terminal width"
-        );
-        assert!(
-            header_line.ends_with("read-only, offline"),
-            "right-aligned badge shifted by wide chars: {header_line:?}"
+            topbar.ends_with("read-only, offline │"),
+            "badge shifted: {topbar:?}"
         );
     }
 
@@ -1497,7 +1392,7 @@ mod tests {
 
         let buf_notice = render(132, 38, &mut app, &theme, None);
         let footer_row = |b: &Buffer| -> String {
-            let y = b.area.height - 1;
+            let y = b.area.height - 2;
             (0..b.area.width).map(|x| b[(x, y)].symbol()).collect()
         };
         assert!(footer_row(&buf_notice).contains("dates read as day/month"));
@@ -1506,7 +1401,7 @@ mod tests {
         let buf_keys = render(132, 38, &mut app, &theme, None);
         let footer = footer_row(&buf_keys);
         assert!(footer.contains("quit"));
-        assert!(footer.contains("loudest"));
+        assert!(footer.contains("busiest"));
         assert!(footer.contains("song"));
     }
 }

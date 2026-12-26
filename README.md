@@ -11,7 +11,7 @@ Requires a recent [Rust](https://rustup.rs/) toolchain (edition 2024).
 ### One command
 
 ```sh
-cargo install --git https://github.com/<your-username>/tau --locked
+cargo install --git https://github.com/KOD666/tau --locked
 ```
 
 > Make sure `~/.cargo/bin` is in your `PATH`, then run `tau --demo`.
@@ -19,7 +19,7 @@ cargo install --git https://github.com/<your-username>/tau --locked
 ### From a local clone
 
 ```sh
-git clone https://github.com/<your-username>/tau
+git clone https://github.com/KOD666/tau
 cd tau
 ./build.sh install
 ```

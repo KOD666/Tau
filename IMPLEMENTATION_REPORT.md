@@ -28,7 +28,7 @@
 - PTY `--demo` (132×38): startup `9.5 ms`, peak `VmHWM` `5,436 kB`, 10 s idle CPU `0.0 s`, exited `0`, left alt-screen.
 - PTY `test-chat.zip` (132×38): startup `40.7 ms`, peak `VmHWM` `7,440 kB`, idle CPU `0.0 s`, exited `0`, left alt-screen.
 - Live Arch Caelestia theme PTY check: `rc=0`, rendered exact `primary` (`182;223;255`), `tertiary` (`255;173;228`), `onSurface` (`213;231;255`), left alt-screen.
+- Real `mpv v0.42.0` IPC & PTY check (`--ao=null` and host audio, silent WAVs): `observe_property` (`time-pos`, `duration`, `pause`), pause/resume, progress ticks (`00:00/00:05` → `00:01/00:05` → `00:02/00:05`), year switching (`2026.wav` → `2025.wav` → `no song for 2024` stopping `mpv`), EOF/`quit` exit `0`, left alt-screen, 0 stray `mpv` processes.
 
 ## Unresolved
-- Real `mpv` audio playback not checked: `mpv --version` fails on this PC due to missing `libsndio.so.9` (system packages intentionally untouched).
 - Non-Unix (`#[cfg(not(unix))]`) compilation verified by code inspection only (no non-Unix toolchain installed).

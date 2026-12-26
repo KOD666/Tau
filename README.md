@@ -64,5 +64,5 @@ The window needs to be at least `80 × 20`. At widths below `120`, scrollback sh
 
 - **WhatsApp trims long exports:** WhatsApp limits how many messages are included when exporting a chat (especially with media, though even without media very old history may be omitted).
 - **System notices containing `: `:** WhatsApp system notices that contain `: ` can look identical to a regular `Sender: message` line and may be parsed as a message.
-- **Song playback (`mpv`):** `--songs` depends on a working `mpv` binary on Unix (elsewhere the song line reports `songs aren't supported yet`). If `mpv` is missing or broken (for example missing `libsndio.so.9`), scrollback stays running and displays `songs need a working mpv`.
+- **Song playback (`mpv`):** `--songs` depends on a working `mpv` binary on Unix (elsewhere the song line reports `songs aren't supported yet`). If `mpv` is missing or fails to start, scrollback stays running and displays `songs need a working mpv`.
 - **Display-only terminal colors:** Dynamic Caelestia theming requires a truecolor terminal (`COLORTERM=truecolor` or `24bit`); otherwise scrollback falls back to standard 16-color terminal colors.

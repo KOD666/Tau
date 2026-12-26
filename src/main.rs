@@ -7,13 +7,16 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
+use chrono::Datelike;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use scrollback::app::{Action, App};
 use scrollback::model::Chat;
 use scrollback::parse::{DateOrder, Parsed};
+use scrollback::song::Player;
 use scrollback::theme::ThemeSource;
 
+const PLAYING_POLL: Duration = Duration::from_millis(250);
 const IDLE_POLL: Duration = Duration::from_secs(1);
 const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -171,27 +174,58 @@ fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     theme_source: &mut ThemeSource,
+    player: &mut Player,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
+    let mut prev_year = app.date.year();
 
     loop {
         if dirty {
-            terminal.draw(|f| scrollback::ui::draw(f, app, theme_source.current(), None))?;
+            terminal.draw(|f| {
+                scrollback::ui::draw(
+                    f,
+                    app,
+                    theme_source.current(),
+                    player.view(app.date.year()).as_ref(),
+                )
+            })?;
             dirty = false;
         }
 
+        let base_poll = if player.is_playing() {
+            PLAYING_POLL
+        } else {
+            IDLE_POLL
+        };
         let timeout =
-            IDLE_POLL.min(THEME_CHECK_INTERVAL.saturating_sub(last_theme_check.elapsed()));
+            base_poll.min(THEME_CHECK_INTERVAL.saturating_sub(last_theme_check.elapsed()));
         if event::poll(timeout)? {
             match event::read()? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => match app.key(k) {
                     Action::Quit => break,
-                    Action::None | Action::ToggleSong => dirty = true,
+                    Action::ToggleSong => {
+                        let year = app.date.year();
+                        player.toggle(year);
+                        prev_year = year;
+                        dirty = true;
+                    }
+                    Action::None => {
+                        let year = app.date.year();
+                        if year != prev_year {
+                            prev_year = year;
+                            player.year_changed(year);
+                        }
+                        dirty = true;
+                    }
                 },
                 Event::Resize(_, _) => dirty = true,
                 _ => {}
             }
+        }
+
+        if player.tick() {
+            dirty = true;
         }
 
         if last_theme_check.elapsed() >= THEME_CHECK_INTERVAL {
@@ -216,7 +250,6 @@ fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Cli::Run(config) => {
-            let _ = &config.songs;
             let (chats, guessed) = if config.demo {
                 (scrollback::sample::sample(), None)
             } else {
@@ -228,10 +261,14 @@ fn run() -> anyhow::Result<()> {
                 app.notice = Some(date_order_notice(order));
             }
 
+            let mut player = Player::new(config.songs);
+            player.year_changed(app.date.year());
+
             let mut theme_source = ThemeSource::new(config.theme);
             let mut terminal = ratatui::init();
-            let result = run_loop(&mut terminal, &mut app, &mut theme_source);
+            let result = run_loop(&mut terminal, &mut app, &mut theme_source, &mut player);
             ratatui::restore();
+            player.stop();
             result
         }
     }

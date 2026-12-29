@@ -17,6 +17,7 @@ use scrollback::model::Chat;
 use scrollback::onboard::{self, OpenAction, OpenScreen, SidesAction, SidesScreen};
 use scrollback::parse::{DateOrder, Parsed};
 use scrollback::song::Player;
+use scrollback::stats;
 use scrollback::theme::{Theme, ThemeSource};
 
 const FRAME_POLL: Duration = Duration::from_millis(25);
@@ -31,11 +32,14 @@ USAGE:
     tau                 Drop a chat onto the window, or type its path
     tau FILE... [--songs DIR] [--dates dmy|mdy|ymd] [--theme FILE]
     tau --demo [--songs DIR] [--theme FILE]
+    tau FILE... --stats [--dates dmy|mdy|ymd]
     tau --help | -h
     tau --version | -V
 
 OPTIONS:
     --demo              Open built-in sample chats
+    --stats             Print message totals, the longest chat and the longest
+                        daily streak for every year, laughs and slang, then exit
     --songs DIR         Directory of songs to play alongside days
     --dates ORDER       Date order for ambiguous dates: dmy, mdy, or ymd
     --theme FILE        Path to a Caelestia scheme.json file
@@ -52,8 +56,10 @@ KEYS:
     Enter / Esc         Close the open list
     o                   Open another chat (or just drop it on the window)
     s                   Set the receiver (left) and the sender (right)
-    i                   Who talked, and this day in earlier years
+    i                   All the numbers, who talked, and this day in earlier years
     g                   Jump to the busiest day of the current year
+    n / N               Next or previous funny moment (7 or more 😂 🤣)
+    e                   List funny moments; Tab sorts, y keeps to this year
     Space               Toggle song playback
     q / Esc / Ctrl-c    Quit
 ";
@@ -69,6 +75,7 @@ enum Cli {
 struct Config {
     files: Vec<PathBuf>,
     demo: bool,
+    stats: bool,
     songs: Option<PathBuf>,
     dates: Option<DateOrder>,
     theme: Option<PathBuf>,
@@ -95,6 +102,7 @@ where
     let mut parser = lexopt::Parser::from_iter(args);
     let mut files = Vec::new();
     let mut demo = false;
+    let mut stats = false;
     let mut songs = None;
     let mut dates = None;
     let mut theme = None;
@@ -104,6 +112,7 @@ where
             Short('h') | Long("help") => return Ok(Cli::Help),
             Short('V') | Long("version") => return Ok(Cli::Version),
             Long("demo") => demo = true,
+            Long("stats") => stats = true,
             Long("songs") => songs = Some(PathBuf::from(parser.value()?)),
             Long("theme") => theme = Some(PathBuf::from(parser.value()?)),
             Long("dates") => {
@@ -122,9 +131,14 @@ where
         bail!("--demo cannot be used with file arguments");
     }
 
+    if stats && !demo && files.is_empty() {
+        bail!("--stats needs a chat file or --demo");
+    }
+
     Ok(Cli::Run(Config {
         files,
         demo,
+        stats,
         songs,
         dates,
         theme,
@@ -451,6 +465,22 @@ fn run_loop(
     Ok(())
 }
 
+fn print_stats(config: &Config) -> anyhow::Result<()> {
+    let chats = if config.demo {
+        scrollback::sample::sample()
+    } else {
+        let mut stderr = io::stderr().lock();
+        let (chats, guessed) = load_chats(&config.files, config.dates, &mut stderr)?;
+        if let Some(order) = guessed {
+            let _ = writeln!(stderr, "{}", date_order_notice(order));
+        }
+        chats
+    };
+    let reports: Vec<String> = chats.iter().map(stats::report).collect();
+    let _ = io::stdout().write_all(reports.join("\n").as_bytes());
+    Ok(())
+}
+
 fn run() -> anyhow::Result<()> {
     match parse_args(std::env::args_os())? {
         Cli::Help => {
@@ -461,6 +491,7 @@ fn run() -> anyhow::Result<()> {
             let _ = writeln!(io::stdout(), "tau {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Cli::Run(config) if config.stats => print_stats(&config),
         Cli::Run(config) => {
             let mut session = Session::new(config.dates);
             if config.demo {
@@ -606,11 +637,21 @@ mod tests {
             Cli::Run(Config {
                 files: Vec::new(),
                 demo: true,
+                stats: false,
                 songs: Some(PathBuf::from("/music")),
                 dates: None,
                 theme: Some(PathBuf::from("/tmp/scheme.json")),
             })
         );
+    }
+
+    #[test]
+    fn stats_needs_something_to_read() {
+        assert!(parse_args(args(&["tau", "--stats"])).is_err());
+        for ok in [["tau", "--stats", "--demo"], ["tau", "a.txt", "--stats"]] {
+            let cli = parse_args(args(&ok)).unwrap();
+            assert!(matches!(cli, Cli::Run(Config { stats: true, .. })));
+        }
     }
 
     #[test]
@@ -636,6 +677,7 @@ mod tests {
             Cli::Run(Config {
                 files: vec![PathBuf::from("a.txt"), PathBuf::from("b.zip")],
                 demo: false,
+                stats: false,
                 songs: Some(PathBuf::from("tracks")),
                 dates: Some(DateOrder::Mdy),
                 theme: None,

@@ -4,6 +4,7 @@ use std::ops::{Bound, Range};
 use chrono::{Datelike, NaiveDate};
 
 use crate::parse::{Kind, Message, Parsed};
+use crate::stats::Stats;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chat {
@@ -13,6 +14,7 @@ pub struct Chat {
     pub me: Option<u16>,
     messages: Vec<Message>,
     day_ranges: BTreeMap<NaiveDate, Range<usize>>,
+    stats: Stats,
 }
 
 impl Chat {
@@ -34,13 +36,23 @@ impl Chat {
             name,
             people: p.people,
             me: None,
+            stats: Stats::new(&p.messages),
             messages: p.messages,
             day_ranges,
         }
     }
 
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// Where the messages of `date` start in `messages()`.
+    pub fn day_start(&self, date: NaiveDate) -> usize {
+        self.day_ranges.get(&date).map_or(0, |r| r.start)
     }
 
     pub fn next_day(&self, date: NaiveDate) -> Option<NaiveDate> {
@@ -50,6 +62,11 @@ impl Chat {
 
     pub fn prev_day(&self, date: NaiveDate) -> Option<NaiveDate> {
         self.day_ranges.range(..date).next_back().map(|(&d, _)| d)
+    }
+
+    /// Every day with messages, and how many.
+    pub fn day_counts(&self) -> impl Iterator<Item = (NaiveDate, usize)> + '_ {
+        self.day_ranges.iter().map(|(&date, r)| (date, r.len()))
     }
 
     pub fn years(&self) -> Vec<(i32, usize)> {

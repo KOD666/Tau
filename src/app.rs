@@ -4,6 +4,7 @@ use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::fun::Moment;
 use crate::model::Chat;
 use crate::parse::{Kind, Message};
 
@@ -43,6 +44,23 @@ pub(crate) enum RowKind {
     Text { text: String, block_w: usize },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FunnySort {
+    Laughs,
+    Newest,
+    Oldest,
+}
+
+/// The open list of funny moments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FunnyList {
+    pub sort: FunnySort,
+    /// Only the year being read, instead of the whole chat.
+    pub this_year: bool,
+    pub selected: usize,
+    pub items: Vec<Moment>,
+}
+
 /// One line of the message area.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Row {
@@ -71,6 +89,11 @@ pub struct App {
     pub notice: Option<String>,
     /// Whether the day's details panel is open.
     pub info: bool,
+    pub(crate) funny: Option<FunnyList>,
+    /// Message to bring on screen at the next draw.
+    jump: Option<usize>,
+    /// The message last jumped to, with the date and scroll position it was shown at.
+    jumped: Option<(usize, NaiveDate, usize)>,
     preview_rows: usize,
     /// Furthest scroll position of the day on screen; unknown until it has been drawn.
     max_scroll: Option<usize>,
@@ -245,6 +268,9 @@ impl App {
             scroll: 0,
             notice: None,
             info: false,
+            funny: None,
+            jump: None,
+            jumped: None,
             preview_rows: 0,
             max_scroll: None,
             clock_target: None,
@@ -266,6 +292,9 @@ impl App {
             return Action::Quit;
         }
 
+        if self.funny.is_some() {
+            return self.funny_key(k.code);
+        }
         match k.code {
             KeyCode::Esc if self.focus != Column::Preview => {
                 self.focus = Column::Preview;
@@ -284,6 +313,18 @@ impl App {
             KeyCode::Char('s') => Action::Sides,
             KeyCode::Char('i') => {
                 self.info = !self.info;
+                Action::None
+            }
+            KeyCode::Char('n') => {
+                self.jump_funny(true);
+                Action::None
+            }
+            KeyCode::Char('N') => {
+                self.jump_funny(false);
+                Action::None
+            }
+            KeyCode::Char('e') => {
+                self.open_funny();
                 Action::None
             }
             KeyCode::Char(' ') => Action::ToggleSong,
@@ -324,17 +365,138 @@ impl App {
                 Action::None
             }
             KeyCode::Char('g') => {
-                if let Some(loud) = self
-                    .chats
-                    .get(self.chat)
-                    .and_then(|c| c.loudest_day(self.date.year()))
-                {
-                    self.date = loud;
+                let chat = self.chats.get(self.chat);
+                if let Some(day) = chat.and_then(|c| c.loudest_day(self.date.year())) {
+                    self.date = day;
                     self.scroll = 0;
                 }
                 Action::None
             }
             _ => Action::None,
+        }
+    }
+
+    fn close_all(&mut self) {
+        self.info = false;
+        self.funny = None;
+        self.focus = Column::Preview;
+    }
+
+    fn open_funny(&mut self) {
+        self.close_all();
+        self.funny = Some(FunnyList {
+            sort: FunnySort::Laughs,
+            this_year: false,
+            selected: 0,
+            items: Vec::new(),
+        });
+        self.fill_funny();
+        if self.funny.as_ref().is_some_and(|l| l.items.is_empty()) {
+            self.funny = None;
+            self.notice = Some("no 😂 or 🤣 moments in this chat".into());
+        }
+    }
+
+    fn fill_funny(&mut self) {
+        let (Some(list), Some(chat)) = (&mut self.funny, self.chats.get(self.chat)) else {
+            return;
+        };
+        let year = self.date.year();
+        let messages = chat.messages();
+        let all = chat.stats().moments.iter().copied();
+        list.items = all
+            .filter(|m| !list.this_year || messages[m.start].at.year() == year)
+            .collect();
+        // Oldest first already, so equal laughs stay in that order.
+        match list.sort {
+            FunnySort::Laughs => list.items.sort_by_key(|m| std::cmp::Reverse(m.laughs)),
+            FunnySort::Newest => list.items.reverse(),
+            FunnySort::Oldest => {}
+        }
+        list.selected = 0;
+    }
+
+    fn funny_key(&mut self, code: KeyCode) -> Action {
+        let Some(list) = &mut self.funny else {
+            return Action::None;
+        };
+        let step = match code {
+            KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Esc | KeyCode::Char('e') => {
+                self.funny = None;
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let chosen = list.items.get(list.selected).map(|m| m.start);
+                self.funny = None;
+                if let Some(message) = chosen {
+                    self.jump_to(message);
+                }
+                return Action::None;
+            }
+            KeyCode::Tab | KeyCode::Char('s') => {
+                list.sort = match list.sort {
+                    FunnySort::Laughs => FunnySort::Newest,
+                    FunnySort::Newest => FunnySort::Oldest,
+                    FunnySort::Oldest => FunnySort::Laughs,
+                };
+                self.fill_funny();
+                return Action::None;
+            }
+            KeyCode::Char('y') => {
+                list.this_year = !list.this_year;
+                self.fill_funny();
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::Down | KeyCode::Char('d') => 1,
+            KeyCode::PageUp => -(DEFAULT_PAGE_STEP as isize),
+            KeyCode::PageDown => DEFAULT_PAGE_STEP as isize,
+            _ => return Action::None,
+        };
+        let last = list.items.len().saturating_sub(1);
+        list.selected = list.selected.saturating_add_signed(step).min(last);
+        Action::None
+    }
+
+    fn jump_to(&mut self, message: usize) {
+        let chat = self.chats.get(self.chat);
+        if let Some(msg) = chat.and_then(|c| c.messages().get(message)) {
+            self.date = msg.at.date();
+            self.scroll = 0;
+            self.max_scroll = None;
+            self.focus = Column::Preview;
+            self.jump = Some(message);
+        }
+    }
+
+    /// Goes to the next or previous funny moment from the one jumped to, or from the
+    /// message at the top of the screen.
+    fn jump_funny(&mut self, forward: bool) {
+        let Some(chat) = self.chats.get(self.chat) else {
+            return;
+        };
+        let here = self
+            .jumped
+            .filter(|&(message, date, scroll)| {
+                let same_chat = chat.messages().get(message).map(|m| m.at.date()) == Some(date);
+                same_chat && (date, scroll) == (self.date, self.scroll)
+            })
+            .map(|(message, ..)| message);
+        let top = self.cached_rows().get(self.scroll);
+        let top = chat.day_start(self.date) + top.map_or(0, |r| r.msg_index);
+        let mut funny = chat.stats().moments.iter().filter(|m| m.is_funny());
+        let found = match (forward, here) {
+            (true, Some(here)) => funny.find(|m| m.start > here),
+            (true, None) => funny.find(|m| m.start >= top),
+            (false, here) => funny.rfind(|m| m.start < here.unwrap_or(top)),
+        };
+        match found.map(|m| m.start) {
+            Some(message) => self.jump_to(message),
+            None => {
+                let way = if forward { "after" } else { "before" };
+                self.notice = Some(format!("no funny moments {way} this one"));
+            }
         }
     }
 
@@ -385,7 +547,7 @@ impl App {
             self.chat = index;
             self.date = start_date_for(chat);
             self.scroll = 0;
-            self.focus = Column::Preview;
+            self.close_all();
         }
     }
 
@@ -507,7 +669,21 @@ impl App {
         let max = total.saturating_sub(visible);
         self.preview_rows = visible;
         self.max_scroll = Some(max);
+        let mut landed = None;
+        if let (Some(message), Some(chat)) = (self.jump.take(), self.chats.get(self.chat)) {
+            let local = message.saturating_sub(chat.day_start(self.date));
+            let row = self
+                .cached_rows()
+                .iter()
+                .position(|r| r.msg_index == local && matches!(r.kind, RowKind::Text { .. }));
+            // Leaves room above for what was so funny.
+            self.scroll = row.unwrap_or(0).saturating_sub(visible / 2);
+            landed = Some(message);
+        }
         self.scroll = self.scroll.min(max);
+        if let Some(message) = landed {
+            self.jumped = Some((message, self.date, self.scroll));
+        }
     }
 
     pub(crate) fn cached_rows(&self) -> &[Row] {

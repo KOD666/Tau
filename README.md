@@ -75,6 +75,9 @@ tau path/to/chat1.zip path/to/chat2.txt
 # Override ambiguous date order (dmy, mdy, or ymd; case-insensitive)
 tau chat.zip --dates mdy
 
+# Print message totals, the longest chat and the longest streak, then exit
+tau chat.zip --stats
+
 # Follow a Caelestia scheme.json theme file (truecolor terminals)
 tau chat.zip --theme /path/to/scheme.json
 
@@ -85,6 +88,7 @@ tau chat.zip --songs ~/Music
 ### Flags
 
 - `--demo` — open built-in sample chats (cannot be combined with file arguments)
+- `--stats` — print message totals, the longest chat and the longest daily streak, overall and per year, plus laughs and slang, then exit; needs a file or `--demo`, and can be piped
 - `--songs DIR` — directory of per-year songs named `<year>.<mp3|m4a|ogg|opus|flac|wav>`; toggle playback with `Space` (uses an unnamed IPC pair with `mpv`, no socket file on disk)
 - `--dates dmy|mdy|ymd` — override date order when dates are ambiguous; if guessed, the footer notes `dates read as <order>, change with --dates` until you press a key
 - `--theme FILE` — path to a Caelestia `scheme.json` file (defaults to `$XDG_STATE_HOME/caelestia/scheme.json` or `~/.local/state/caelestia/scheme.json`)
@@ -103,10 +107,22 @@ Files given on the command line are loaded before the terminal enters the altern
 | `Enter` / `Esc` | Close the open list |
 | `o` | Open another chat (or just drop it on the window) |
 | `s` | Set the receiver and the sender |
-| `i` | Show who talked, and this day in earlier years |
+| `i` | Show all the numbers, who talked, and this day in earlier years |
+| `n` / `N` | Jump to the next or previous funny moment |
+| `e` | List funny moments: `Enter` goes there, `Tab` changes the sorting, `y` keeps to this year |
 | `g` | Jump to the busiest day of the current year |
 | `Space` | Toggle song playback |
 | `q` / `Esc` / `Ctrl-c` | Quit |
+
+### The numbers
+
+The panel under the clock shows messages and characters for the whole chat and for the year you're in, with that year's records. Short windows show fewer of them and narrow ones none; `i` always shows them all.
+
+- **Characters** are those typed in messages. Attachments count as messages but add no characters.
+- **Longest chat** is the longest stretch without a silence of more than 30 minutes. It belongs to the year it started in.
+- **Longest streak** is the most days in a row with messages. A year's streak stops at new year; the all-time one doesn't.
+- **Laughs** are 😂 and 🤣. Laughing messages close together (at most one message and 5 minutes apart) make one moment: 2 to 6 emojis is *decent funny*, 7 or more is *funny*.
+- **Slang** counts a fixed list of words (`WORDS` in `src/fun.rs`), whole words only, in any case. Stretched ones like `bccc` count too.
 
 Scrolling past the end of a day carries on into the next day with messages. The window needs to be at least `80 × 20`; the clock card shrinks to one line in short, narrow windows.
 

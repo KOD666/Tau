@@ -18,6 +18,15 @@ pub struct Theme {
     pub people: [Color; 6],
 }
 
+/// `a` mixed with `b`; terminal colors without known values stay as `a`.
+pub(crate) fn blend(a: Color, b: Color, t: f32) -> Color {
+    let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (a, b) else {
+        return a;
+    };
+    let lerp = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Color::Rgb(lerp(r1, r2), lerp(g1, g2), lerp(b1, b2))
+}
+
 impl Theme {
     pub fn fallback() -> Self {
         Self {
@@ -39,17 +48,15 @@ impl Theme {
         }
     }
 
+    /// The accent, easing toward the text color as `t` goes from 0 to 1.
+    pub fn accent_fade(&self, t: f32) -> Color {
+        blend(self.accent, self.ink, t * 0.5)
+    }
+
     pub fn heat(&self, t: f32) -> Color {
         let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         match (self.soft, self.heat) {
-            (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
-                let lerp = |a: u8, b: u8| -> u8 {
-                    (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
-                        .round()
-                        .clamp(0.0, 255.0) as u8
-                };
-                Color::Rgb(lerp(r1, r2), lerp(g1, g2), lerp(b1, b2))
-            }
+            (a @ Color::Rgb(..), b @ Color::Rgb(..)) => blend(a, b, t),
             _ => {
                 if t < 1.0 / 3.0 {
                     self.soft

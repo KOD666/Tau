@@ -6,6 +6,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::backdrop::Backdrop;
 use crate::command::{self, Palette};
+use crate::dream::{self, Dream};
 use crate::fun::Moment;
 use crate::model::Chat;
 use crate::parse::{Kind, Message};
@@ -109,6 +110,8 @@ pub struct App {
     pub truecolor: bool,
     /// Goes up every second while a chat is open.
     pub beat: u32,
+    /// Covers everything until a key is pressed.
+    pub(crate) dream: Option<Dream>,
     /// Whether a song is playing.
     pub playing: bool,
     /// Seconds since the last key.
@@ -302,6 +305,7 @@ impl App {
             backdrop: Backdrop::default(),
             truecolor: true,
             beat: 0,
+            dream: None,
             playing: false,
             idle: 0,
             pet: true,
@@ -331,6 +335,10 @@ impl App {
             return Action::Quit;
         }
 
+        if self.dream.take().is_some() {
+            // The key that wakes it does nothing else.
+            return Action::None;
+        }
         if self.palette.is_some() {
             return self.palette_key(k);
         }
@@ -384,6 +392,7 @@ impl App {
             KeyCode::Char('r') => self.run("receipt"),
             KeyCode::Char('x') => self.run("dna"),
             KeyCode::Char('m') => self.run("tape"),
+            KeyCode::Char('z') => self.run("dream"),
             KeyCode::Char('b') => {
                 self.set_backdrop(self.backdrop.next());
                 self.notice = Some(format!("background: {}", self.backdrop.name()));
@@ -509,6 +518,7 @@ impl App {
                     None => self.notice = Some("no messages in that year".into()),
                 }
             }
+            "dream" => self.sleep(),
             "tape" => self.show(View::Tape),
             "dna" => match View::dna(chat, self.date) {
                 Some(view) => self.show(view),
@@ -579,6 +589,7 @@ impl App {
     }
 
     fn close_all(&mut self) {
+        self.dream = None;
         self.info = false;
         self.funny = None;
         self.view = None;
@@ -609,6 +620,7 @@ impl App {
             KeyCode::Char('r') => return self.run("receipt"),
             KeyCode::Char('x') => return self.run("dna"),
             KeyCode::Char('m') => return self.run("tape"),
+            KeyCode::Char('z') => return self.run("dream"),
             KeyCode::Char('b') => self.set_backdrop(self.backdrop.next()),
             _ => match view.key(code, chat) {
                 Outcome::Stay => {}
@@ -815,12 +827,34 @@ impl App {
     pub fn second(&mut self) -> bool {
         self.beat = self.beat.wrapping_add(1);
         self.idle = self.idle.saturating_add(1);
+        if self.dream.is_some() {
+            return false;
+        }
+        // Nobody sleeps through their own mixtape.
+        let listening = self.playing && self.view == Some(View::Tape);
+        if self.idle >= dream::ASLEEP_AFTER && !listening {
+            self.sleep();
+            return true;
+        }
         self.backdrop.twinkles() || (self.pet && self.view.is_none())
+    }
+
+    pub fn wake(&mut self) {
+        self.dream = None;
+        self.idle = 0;
+    }
+
+    fn sleep(&mut self) {
+        self.palette = None;
+        self.dream = self.chats.get(self.chat).map(Dream::new);
     }
 
     /// Time until the next frame, or `None` when nothing moves.
     pub fn pace(&self) -> Option<Duration> {
         let awake = self.pet && self.view.is_none() && self.mood.is_some();
+        if let Some(dream) = &self.dream {
+            return dream.moving().then_some(LIVELY);
+        }
         let turning = self.view.is_some_and(|v| v.turns());
         if self.animating() {
             Some(SMOOTH)
@@ -842,6 +876,9 @@ impl App {
 
     /// Rolls the clock toward the current message's time, through midnight if that's nearer.
     pub fn tick(&mut self, elapsed: Duration) {
+        if let Some(dream) = &mut self.dream {
+            dream.age += elapsed.as_secs_f32();
+        }
         self.view_age += elapsed.as_secs_f32();
         self.mood_age += elapsed.as_secs_f32();
         let (Some(target), Some(shown)) = (self.clock_target, self.clock_shown) else {
@@ -1413,6 +1450,33 @@ mod tests {
         assert_eq!(app.pace(), Some(LIVELY));
         app.key(key(KeyCode::Char('m')));
         assert_eq!(app.view, None);
+    }
+
+    #[test]
+    fn falls_asleep_when_left_alone_and_wakes_where_it_was() {
+        let mut app = App::new(fixture_chats());
+        app.key(key(KeyCode::Char('c')));
+        for _ in 1..dream::ASLEEP_AFTER {
+            app.second();
+        }
+        assert!(app.dream.is_none());
+        assert!(app.second() && app.dream.is_some());
+        assert_eq!(app.pace(), Some(LIVELY));
+        app.tick(Duration::from_secs(3600));
+        assert_eq!(app.pace(), None, "hangs still in the end");
+        assert_eq!(app.key(key(KeyCode::Char('q'))), Action::None);
+        assert!(app.dream.is_none() && matches!(app.view, Some(View::Heat { .. })));
+
+        app.key(key(KeyCode::Char('m')));
+        app.playing = true;
+        for _ in 0..dream::ASLEEP_AFTER * 2 {
+            app.second();
+        }
+        assert!(app.dream.is_none(), "stays up while the tape plays");
+        app.key(key(KeyCode::Char('z')));
+        assert!(app.dream.is_some());
+        let ctrl_c = key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.key(ctrl_c), Action::Quit);
     }
 
     #[test]

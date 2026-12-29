@@ -203,6 +203,10 @@ pub(crate) fn draw_box(buf: &mut Buffer, rect: Rect, border: Style) {
 pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>) {
     let area = f.area();
     let buf = f.buffer_mut();
+    if let Some(dream) = &app.dream {
+        dream.draw(buf, area, theme);
+        return;
+    }
     let Some((top, full, bottom)) = draw_frame(buf, area, theme) else {
         return;
     };
@@ -946,6 +950,7 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
             ("r", "receipt"),
             ("x", "dna"),
             ("m", "mixtape"),
+            ("z", "dream"),
             ("b", "background"),
             ("p", "pet"),
         ]
@@ -1731,6 +1736,8 @@ mod tests {
             tape.contains("SIDE A") && tape.contains("blank tape"),
             "{tape}"
         );
+        let (_, dream) = typed("dream");
+        assert!(dream.contains("tau is dreaming"), "{dream}");
         let (_, wrong) = typed("go 1999");
         assert!(wrong.contains("no messages then"), "{wrong}");
         let (_, there) = typed("go 2020");

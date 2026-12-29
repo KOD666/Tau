@@ -118,6 +118,7 @@ Files given on the command line are loaded before the terminal enters the altern
 | `r` | Friendship receipt: `←→` for the whole chat or one year |
 | `x` | Chat DNA: a strand for each person and a rung for each week, `Enter` reads the week |
 | `m` | Mixtape: the year's song on a cassette, `Space` plays it, `←→` changes the year |
+| `z` | Dream mode: your most used words fall down the screen until you press a key |
 | `b` | Next background |
 | `p` | Show or hide the pet |
 | `n` / `N` | Jump to the next or previous funny moment |
@@ -129,6 +130,10 @@ Files given on the command line are loaded before the terminal enters the altern
 ### The pet
 
 Every chat has its own pet, picked from the chat's name. It reads along with you: it laughs near funny moments, gasps at slang, yawns at messages sent after midnight, and turns into a ghost around silences of three days or more. Its hearts show how much you laughed that year, compared with the year you laughed most.
+
+### Dream mode
+
+After three minutes without a key, the words you two use most start falling down the screen. Any key brings you back to where you were. It holds still after ten minutes to spare the battery, and never starts while the mixtape is playing.
 
 ### The numbers
 

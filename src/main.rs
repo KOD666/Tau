@@ -70,6 +70,7 @@ KEYS:
     : or Ctrl-p         Command list: type to filter, Enter runs
     c / v / w / r / x   Heat wall, versus, wrapped, receipt, DNA
     m                   Mixtape: the year's song on a cassette
+    z                   Dream mode, which also starts after 3 minutes without a key
     b                   Next background
     p                   Show or hide the pet
     n / N               Next or previous funny moment (7 or more 😂 🤣)
@@ -409,6 +410,7 @@ impl Session {
                 let mut open = OpenScreen::default();
                 let action = open.paste(&text);
                 if matches!(action, OpenAction::Load(_)) {
+                    self.app.wake();
                     self.screen = Screen::Open(open);
                 }
                 action

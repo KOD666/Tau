@@ -64,6 +64,8 @@ KEYS:
     s                   Set the receiver (left) and the sender (right)
     i                   All the numbers, who talked, and this day in earlier years
     g                   Jump to the busiest day of the current year
+    : or Ctrl-p         Command list: type to filter, Enter runs
+    c / v / w           Heat wall, versus, wrapped
     n / N               Next or previous funny moment (7 or more 😂 🤣)
     e                   List funny moments; Tab sorts, y keeps to this year
     Space               Toggle song playback

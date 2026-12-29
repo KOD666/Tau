@@ -109,6 +109,10 @@ Files given on the command line are loaded before the terminal enters the altern
 | `s` | Set the receiver and the sender |
 | `i` | Show all the numbers, who talked, and this day in earlier years |
 | `Ctrl-o` | Browse for a file, on the first screen |
+| `:` or `Ctrl-p` | Command list at the side: type to filter, `Enter` runs, `Tab` fills in |
+| `c` | Heat wall: every day of every year, `Enter` reads the day |
+| `v` | Versus: two people compared in seven rounds, `y` for this year only |
+| `w` | Wrapped: the year as cards, `←→` cards, `↑↓` years |
 | `n` / `N` | Jump to the next or previous funny moment |
 | `e` | List funny moments: `Enter` goes there, `Tab` changes the sorting, `y` keeps to this year |
 | `g` | Jump to the busiest day of the current year |
@@ -123,6 +127,8 @@ The panel under the clock shows messages and characters for the whole chat and f
 - **Longest chat** is the longest stretch without a silence of more than 30 minutes. It belongs to the year it started in.
 - **Longest streak** is the most days in a row with messages. A year's streak stops at new year; the all-time one doesn't.
 - **Laughs** are 😂 and 🤣. Laughing messages close together (at most one message and 5 minutes apart) make one moment: 2 to 6 emojis is *decent funny*, 7 or more is *funny*.
+- **Reply speed** is the average wait before answering someone else, leaving out waits over 6 hours.
+- **After midnight** means from 00:00 to 04:59.
 - **Slang** counts a fixed list of words (`WORDS` in `src/fun.rs`), whole words only, in any case. Stretched ones like `bccc` count too.
 
 Scrolling past the end of a day carries on into the next day with messages. The window needs to be at least `80 × 20`; the clock card shrinks to one line in short, narrow windows.

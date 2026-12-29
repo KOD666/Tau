@@ -8,11 +8,13 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Column, FunnySort, RowKind};
+use crate::command;
 use crate::fun::{self, Slang};
 use crate::model::Chat;
 use crate::parse::Kind;
 use crate::stats::{Totals, short_number};
 use crate::theme::Theme;
+use crate::views;
 
 const MONTH_NAMES: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -197,17 +199,43 @@ pub(crate) fn draw_box(buf: &mut Buffer, rect: Rect, border: Style) {
 pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>) {
     let area = f.area();
     let buf = f.buffer_mut();
-    let Some((top, body, bottom)) = draw_frame(buf, area, theme) else {
+    let Some((top, full, bottom)) = draw_frame(buf, area, theme) else {
         return;
     };
-    draw_reading(buf, area, body, app, theme);
-    if app.info {
-        draw_info(buf, body, app, theme);
+    // The command list sits beside everything else, or over it when there's no room.
+    let mut body = full;
+    let side_w = command::PANEL_W;
+    if app.palette.is_some() && full.width - side_w > 76 {
+        body.width -= side_w + 1;
     }
-    if app.funny.is_some() {
-        draw_funny(buf, body, app, theme);
+
+    if let (Some(view), Some(chat)) = (&app.view, app.chats.get(app.chat)) {
+        let year = app.date.year();
+        views::draw(buf, body, view, chat, year, app.view_age, theme);
+        let crumb = Line::from(vec![
+            Span::styled("τ  ", Style::default().fg(theme.accent)),
+            Span::styled(
+                truncate_ellipsis(&chat.name, 30),
+                Style::default().fg(theme.ink),
+            ),
+            Span::styled(" › ", Style::default().fg(theme.muted)),
+            Span::styled(view.title(year), Style::default().fg(theme.ink)),
+        ]);
+        render_line(buf, top, crumb.style(Modifier::BOLD));
+    } else {
+        draw_reading(buf, area, body, app, theme);
+        if app.info {
+            draw_info(buf, body, app, theme);
+        }
+        if app.funny.is_some() {
+            draw_funny(buf, body, app, theme);
+        }
+        draw_topbar(buf, top, body, app, theme, song);
     }
-    draw_topbar(buf, top, body, app, theme, song);
+    if let Some(palette) = &app.palette {
+        let side = Rect::new(full.right() - side_w, full.y, side_w, full.height);
+        command::draw(buf, side, palette, theme);
+    }
     draw_footer(buf, bottom, app, theme);
 }
 
@@ -842,7 +870,17 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
         );
         return;
     }
-    let keys: &[(&str, &str)] = if app.funny.is_some() {
+    let keys: &[(&str, &str)] = if app.palette.is_some() {
+        &[
+            ("type", "filter"),
+            ("↑↓", "choose"),
+            ("tab", "fill in"),
+            ("enter", "run"),
+            ("esc", "close"),
+        ]
+    } else if let Some(view) = &app.view {
+        view.keys()
+    } else if app.funny.is_some() {
         &[
             ("↑↓", "choose"),
             ("enter", "go there"),
@@ -854,10 +892,14 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
         &[
             ("←→", "move"),
             ("↑↓", "scroll"),
+            (":", "commands"),
             ("i", "details"),
             ("n", "funny"),
             ("q", "quit"),
             ("e", "funny list"),
+            ("c", "heat wall"),
+            ("v", "versus"),
+            ("w", "wrapped"),
         ]
     } else {
         &[("←→", "move"), ("↑↓", "choose"), ("esc", "close")]
@@ -1598,6 +1640,43 @@ mod tests {
         for (w, h) in [(80, 20), (200, 60)] {
             render(w, h, &mut app, &theme, None);
         }
+    }
+
+    #[test]
+    fn commands_open_every_screen_at_every_size() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let theme = Theme::fallback();
+        let mut app = sample_app();
+        let mut typed = |text: &str| {
+            let keys = std::iter::once(KeyCode::Char(':'));
+            for code in keys.chain(text.chars().map(KeyCode::Char)) {
+                app.key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            let list = buffer_text(&render(132, 38, &mut app, &theme, None));
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            app.tick(std::time::Duration::from_secs(5));
+            for (w, h) in [(80, 20), (100, 24), (220, 70)] {
+                render(w, h, &mut app, &theme, None);
+            }
+            let after = buffer_text(&render(132, 38, &mut app, &theme, None));
+            app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            (list, after)
+        };
+        let (list, heat) = typed("heat");
+        assert!(list.contains("every day of every year"), "{list}");
+        assert!(heat.contains("2020") && heat.contains("2022"), "{heat}");
+        assert!(heat.contains("Mon 12 Sep 2022   4 messages"), "{heat}");
+        let (_, versus) = typed("versus");
+        assert!(
+            versus.contains("VS") && versus.contains("Reply speed"),
+            "{versus}"
+        );
+        let (_, wrapped) = typed("wrapped 2021");
+        assert!(wrapped.contains("In 2021, all of you sent"), "{wrapped}");
+        let (_, wrong) = typed("go 1999");
+        assert!(wrong.contains("no messages then"), "{wrong}");
+        let (_, there) = typed("go 2020");
+        assert!(there.contains("older memory here"), "{there}");
     }
 
     #[test]

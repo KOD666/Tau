@@ -4,9 +4,11 @@ use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::command::{self, Palette};
 use crate::fun::Moment;
 use crate::model::Chat;
 use crate::parse::{Kind, Message};
+use crate::views::{self, Outcome, View};
 
 const DEFAULT_PAGE_STEP: usize = 10;
 const CLOCK_EASE_SECS: f64 = 0.09;
@@ -90,6 +92,11 @@ pub struct App {
     /// Whether the day's details panel is open.
     pub info: bool,
     pub(crate) funny: Option<FunnyList>,
+    /// A full screen over the chat, and how long it has been showing, in seconds.
+    pub(crate) view: Option<View>,
+    pub(crate) view_age: f32,
+    /// The open command list.
+    pub(crate) palette: Option<Palette>,
     /// Message to bring on screen at the next draw.
     jump: Option<usize>,
     /// The message last jumped to, with the date and scroll position it was shown at.
@@ -269,6 +276,9 @@ impl App {
             notice: None,
             info: false,
             funny: None,
+            view: None,
+            view_age: 0.0,
+            palette: None,
             jump: None,
             jumped: None,
             preview_rows: 0,
@@ -292,9 +302,21 @@ impl App {
             return Action::Quit;
         }
 
+        if self.palette.is_some() {
+            return self.palette_key(k);
+        }
+        let ctrl_p = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('p');
+        if ctrl_p || k.code == KeyCode::Char(':') {
+            self.palette = Some(Palette::default());
+            return Action::None;
+        }
         if self.funny.is_some() {
             return self.funny_key(k.code);
         }
+        if self.view.is_some() {
+            return self.view_key(k.code);
+        }
+
         match k.code {
             KeyCode::Esc if self.focus != Column::Preview => {
                 self.focus = Column::Preview;
@@ -327,6 +349,9 @@ impl App {
                 self.open_funny();
                 Action::None
             }
+            KeyCode::Char('c') => self.run("heat"),
+            KeyCode::Char('v') => self.run("versus"),
+            KeyCode::Char('w') => self.run("wrapped"),
             KeyCode::Char(' ') => Action::ToggleSong,
             KeyCode::Left | KeyCode::Char('f' | 'h') => {
                 self.focus = match self.focus {
@@ -364,22 +389,162 @@ impl App {
                 self.scroll_by(self.page_step() as isize);
                 Action::None
             }
-            KeyCode::Char('g') => {
-                let chat = self.chats.get(self.chat);
-                if let Some(day) = chat.and_then(|c| c.loudest_day(self.date.year())) {
-                    self.date = day;
-                    self.scroll = 0;
-                }
-                Action::None
-            }
+            KeyCode::Char('g') => self.run("busiest"),
             _ => Action::None,
         }
+    }
+
+    fn palette_key(&mut self, k: KeyEvent) -> Action {
+        let Some(palette) = &mut self.palette else {
+            return Action::None;
+        };
+        palette.error = None;
+        let last = palette.matches().len().saturating_sub(1);
+        match k.code {
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Up => palette.selected = palette.selected.saturating_sub(1),
+            KeyCode::Down => palette.selected = (palette.selected + 1).min(last),
+            KeyCode::Tab => palette.complete(),
+            KeyCode::Backspace => {
+                // Deleting past the start closes the list, as in vim.
+                if palette.input.pop().is_none() {
+                    self.palette = None;
+                } else {
+                    palette.selected = 0;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(command) = palette.submit() {
+                    return self.run_from_palette(&command);
+                }
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                *palette = Palette::default();
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                palette.input.push(c);
+                palette.selected = 0;
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn run_from_palette(&mut self, command: &str) -> Action {
+        let action = self.run(command);
+        match self.notice.take() {
+            // The list covers part of the footer's job, so it shows what went wrong.
+            Some(error) => {
+                if let Some(palette) = &mut self.palette {
+                    palette.error = Some(error);
+                }
+            }
+            None => self.palette = None,
+        }
+        action
+    }
+
+    /// Runs one command. What went wrong, if anything, is left in `notice`.
+    fn run(&mut self, command: &str) -> Action {
+        let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
+        let Some(chat) = self.chats.get(self.chat) else {
+            return Action::None;
+        };
+        match name {
+            "heat" => self.show(View::Heat { cursor: self.date }),
+            "versus" => match View::versus(chat) {
+                Some(view) => self.show(view),
+                None => self.notice = Some("versus needs two people".into()),
+            },
+            "wrapped" => {
+                let year = if rest.is_empty() {
+                    Some(self.date.year())
+                } else {
+                    rest.parse().ok()
+                };
+                match year.filter(|y| chat.stats().years.contains_key(y)) {
+                    Some(year) => self.show(View::Wrapped { year, card: 0 }),
+                    None => self.notice = Some("no messages in that year".into()),
+                }
+            }
+            "go" => match command::parse_days(rest) {
+                None => self.notice = Some("try 2024, 2024-03 or 2024-03-10".into()),
+                Some((first, last)) => {
+                    let mut days = chat.day_counts().map(|(day, _)| day);
+                    let found = days.find(|day| (first..=last).contains(day));
+                    drop(days);
+                    match found {
+                        Some(day) => self.read(day),
+                        None => self.notice = Some("no messages then".into()),
+                    }
+                }
+            },
+            "busiest" => {
+                if let Some(day) = chat.loudest_day(self.date.year()) {
+                    self.read(day);
+                }
+            }
+            "funny" => self.open_funny(),
+            "next" | "prev" => {
+                self.close_all();
+                self.jump_funny(name == "next");
+            }
+            "details" => {
+                self.close_all();
+                self.info = true;
+            }
+            "close" => self.close_all(),
+            "open" => return Action::Open,
+            "sides" => return Action::Sides,
+            "song" => return Action::ToggleSong,
+            "quit" => return Action::Quit,
+            _ => {}
+        }
+        Action::None
     }
 
     fn close_all(&mut self) {
         self.info = false;
         self.funny = None;
+        self.view = None;
         self.focus = Column::Preview;
+    }
+
+    fn show(&mut self, view: View) {
+        self.close_all();
+        self.view = Some(view);
+        self.view_age = 0.0;
+    }
+
+    fn read(&mut self, day: NaiveDate) {
+        self.close_all();
+        self.date = day;
+        self.scroll = 0;
+    }
+
+    fn view_key(&mut self, code: KeyCode) -> Action {
+        let (Some(view), Some(chat)) = (&mut self.view, self.chats.get(self.chat)) else {
+            return Action::None;
+        };
+        let same = match view {
+            View::Heat { .. } => 'c',
+            View::Versus { .. } => 'v',
+            View::Wrapped { .. } => 'w',
+        };
+        match code {
+            KeyCode::Char(c) if c == same => self.view = None,
+            KeyCode::Char('c') => return self.run("heat"),
+            KeyCode::Char('v') => return self.run("versus"),
+            KeyCode::Char('w') => return self.run("wrapped"),
+            _ => match view.key(code, chat) {
+                Outcome::Stay => {}
+                Outcome::Replay => self.view_age = 0.0,
+                Outcome::Close => self.view = None,
+                Outcome::Quit => return Action::Quit,
+                Outcome::Read(day) => self.read(day),
+            },
+        }
+        Action::None
     }
 
     fn open_funny(&mut self) {
@@ -564,11 +729,14 @@ impl App {
     }
 
     pub fn animating(&self) -> bool {
-        self.clock_target.is_some() && self.clock_shown != self.clock_target
+        let clock = self.clock_target.is_some() && self.clock_shown != self.clock_target;
+        let view = self.view.is_some_and(|v| v.animates());
+        clock || (view && self.view_age < views::ANIMATION)
     }
 
     /// Rolls the clock toward the current message's time, through midnight if that's nearer.
     pub fn tick(&mut self, elapsed: Duration) {
+        self.view_age += elapsed.as_secs_f32();
         let (Some(target), Some(shown)) = (self.clock_target, self.clock_shown) else {
             return;
         };

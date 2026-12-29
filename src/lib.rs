@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod command;
 pub mod fun;
 pub mod import;
 pub mod model;
@@ -12,3 +13,4 @@ pub mod song;
 pub mod stats;
 pub mod theme;
 pub mod ui;
+pub mod views;

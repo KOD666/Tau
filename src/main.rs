@@ -67,7 +67,8 @@ KEYS:
     s                   Set the receiver (left) and the sender (right)
     i                   All the numbers, who talked, and this day in earlier years
     g                   Jump to the busiest day of the current year
-    : or Ctrl-p         Command list: type to filter, Enter runs
+    : or Ctrl-p         Command list: type to filter, Enter runs. Has laughs,
+                        slang, longest chat and longest streak
     c / v / w / r / x   Heat wall, versus, wrapped, receipt, DNA
     m                   Mixtape: the year's song on a cassette
     z                   Dream mode, which also starts after 3 minutes without a key

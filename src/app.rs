@@ -61,6 +61,15 @@ pub(crate) enum FunnySort {
     Oldest,
 }
 
+/// Numbers that open on their own, by command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Record {
+    Laughs,
+    Slang,
+    LongestChat,
+    LongestStreak,
+}
+
 /// The open list of funny moments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FunnyList {
@@ -99,6 +108,7 @@ pub struct App {
     pub notice: Option<String>,
     /// Whether the day's details panel is open.
     pub info: bool,
+    pub(crate) record: Option<Record>,
     pub(crate) funny: Option<FunnyList>,
     /// A full screen over the chat, and how long it has been showing, in seconds.
     pub(crate) view: Option<View>,
@@ -298,6 +308,7 @@ impl App {
             scroll: 0,
             notice: None,
             info: false,
+            record: None,
             funny: None,
             view: None,
             view_age: 0.0,
@@ -363,6 +374,10 @@ impl App {
                 self.info = false;
                 Action::None
             }
+            KeyCode::Esc if self.record.is_some() => {
+                self.record = None;
+                Action::None
+            }
             KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
             KeyCode::Enter => {
                 self.focus = Column::Preview;
@@ -372,6 +387,7 @@ impl App {
             KeyCode::Char('s') => Action::Sides,
             KeyCode::Char('i') => {
                 self.info = !self.info;
+                self.record = None;
                 Action::None
             }
             KeyCode::Char('n') => {
@@ -569,6 +585,13 @@ impl App {
                 self.close_all();
                 self.info = true;
             }
+            "laughs" => self.show_record(Record::Laughs),
+            "slang" => self.show_record(Record::Slang),
+            "longest" => self.show_record(if rest == "chat" {
+                Record::LongestChat
+            } else {
+                Record::LongestStreak
+            }),
             "pet" => self.pet = !self.pet,
             "close" => self.close_all(),
             "open" => return Action::Open,
@@ -591,9 +614,15 @@ impl App {
     fn close_all(&mut self) {
         self.dream = None;
         self.info = false;
+        self.record = None;
         self.funny = None;
         self.view = None;
         self.focus = Column::Preview;
+    }
+
+    fn show_record(&mut self, record: Record) {
+        self.close_all();
+        self.record = Some(record);
     }
 
     fn show(&mut self, view: View) {

@@ -10,10 +10,10 @@ use unicode_width::UnicodeWidthStr;
 use crate::theme::Theme;
 use crate::ui::{draw_box, fill_bg, render_line, scroll_window, selection_style, truncate_start};
 
-pub(crate) const PANEL_W: u16 = 42;
+pub(crate) const PANEL_W: u16 = 44;
 
 /// Name as typed, then what it does. `YEAR` and `DATE` stand for what you add.
-pub(crate) const COMMANDS: [(&str, &str); 25] = [
+pub(crate) const COMMANDS: [(&str, &str); 29] = [
     ("heat", "every day of every year"),
     ("versus", "you against them"),
     ("wrapped", "the year as cards"),
@@ -31,6 +31,10 @@ pub(crate) const COMMANDS: [(&str, &str); 25] = [
     ("funny", "list of funny moments"),
     ("next", "next funny moment"),
     ("prev", "previous funny moment"),
+    ("laughs", "how often you laughed"),
+    ("slang", "most used slang"),
+    ("longest chat", "without a real pause"),
+    ("longest streak", "days in a row"),
     ("busiest", "loudest day this year"),
     ("details", "all the numbers"),
     ("pet", "show or hide the pet"),
@@ -160,7 +164,7 @@ pub(crate) fn draw(buf: &mut Buffer, rect: Rect, palette: &Palette, theme: &Them
             fill_bg(buf, row, bg);
         }
         let quiet = if bg.is_some() { style } else { muted };
-        let pad = 13usize.saturating_sub(name.width());
+        let pad = 15usize.saturating_sub(name.width());
         let line = Line::from(vec![
             Span::styled(format!(" {name}{}", " ".repeat(pad)), style),
             Span::styled(*about, quiet),

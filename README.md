@@ -137,7 +137,9 @@ After three minutes without a key, the words you two use most start falling down
 
 ### The numbers
 
-The panel under the clock shows messages and characters for the whole chat and for the year you're in, with that year's records. Short windows show fewer of them and narrow ones none; `i` always shows them all.
+The panel under the clock shows messages and characters for the whole chat and for the year you're in. Short windows show fewer of them and narrow ones none.
+
+The rest opens from the command list (`:`), with the year you're in beside all time: `laughs`, `slang`, `longest chat` and `longest streak`. `Esc` closes it. `i` shows all the numbers at once.
 
 - **Characters** are those typed in messages. Attachments count as messages but add no characters.
 - **Longest chat** is the longest stretch without a silence of more than 30 minutes. It belongs to the year it started in.

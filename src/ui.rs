@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Column, FunnySort, RowKind};
+use crate::app::{App, Column, FunnySort, Record, RowKind};
 use crate::backdrop::{self, Backdrop};
 use crate::command;
 use crate::fun::{self, Slang};
@@ -245,6 +245,9 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>
         backdrop::paint(buf, area, full, app.backdrop, hour(app), app.beat, theme);
         if app.info {
             draw_info(buf, body, app, theme);
+        }
+        if let Some(record) = app.record {
+            draw_record(buf, body, record, app, theme);
         }
         if app.funny.is_some() {
             draw_funny(buf, body, app, theme);
@@ -620,7 +623,7 @@ fn draw_funny(buf: &mut Buffer, body: Rect, app: &App, theme: &Theme) {
     }
 }
 
-/// Numbers for the whole chat and the year being read. Sections that don't fit are left
+/// Totals for the whole chat and the year being read. Sections that don't fit are left
 /// out whole, from the bottom.
 fn draw_stats_panel(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
     let Some(chat) = app.chats.get(app.chat) else {
@@ -634,62 +637,103 @@ fn draw_stats_panel(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
         [("Messages", t.messages), ("Characters", t.chars)]
             .map(|(label, n)| format!("{label:<12}{:>8}", short_number(n)))
     };
-    let longest = |found: Option<(String, String)>| {
-        found.map_or(["none".into(), String::new()], |(length, when)| {
-            [length, when]
-        })
-    };
     let sections = [
         ("ALL TIME".to_string(), counts(&stats.all)),
         (year.to_string(), counts(this_year)),
-        (
-            format!(
-                "{:<16}{:>4}",
-                format!("LAUGHS IN {year}"),
-                short_number(this_year.laughs)
-            ),
-            [
-                format!("{:<14}{:>6}", "Funny", short_number(this_year.funny)),
-                format!(
-                    "{:<14}{:>6}",
-                    "Decent funny",
-                    short_number(this_year.decent)
-                ),
-            ],
-        ),
-        (
-            format!(
-                "{:<14}{:>6}",
-                format!("SLANG IN {year}"),
-                short_number(this_year.slang_total())
-            ),
-            top_slang(&this_year.slang, usize::from(rect.width - 2)),
-        ),
-        (
-            format!("LONGEST CHAT IN {year}"),
-            longest(this_year.sitting.map(|s| (s.length(), s.when(false)))),
-        ),
-        (
-            format!("LONGEST STREAK IN {year}"),
-            longest(this_year.streak.map(|s| (s.length(), s.when(false)))),
-        ),
     ];
 
     let muted = Style::default().fg(theme.muted);
     let ink = Style::default().fg(theme.ink);
-    let bold = ink.add_modifier(Modifier::BOLD);
     let mut y = rect.y;
-    for (i, (heading, [first, second])) in sections.into_iter().enumerate() {
+    for (heading, [first, second]) in sections {
         if y + 3 > rect.bottom() {
             break;
         }
-        let first_style = if i < 4 { ink } else { bold };
-        for (text, style) in [(heading, muted), (first, first_style), (second, ink)] {
+        for (text, style) in [(heading, muted), (first, ink), (second, ink)] {
             let row = Rect::new(rect.x + 2, y, rect.width - 2, 1);
             render_line(buf, row, Line::from(Span::styled(text, style)));
             y += 1;
         }
         y += 1;
+    }
+}
+
+/// One row of a label, the year's number and the all-time one.
+fn draw_columns(buf: &mut Buffer, inner: Rect, y: u16, cells: [(&str, Style); 3]) {
+    let spans = cells
+        .into_iter()
+        .zip([15, 24, 0])
+        .map(|((text, style), w)| Span::styled(format!("{text:<w$}"), style));
+    let at = Rect::new(inner.x, inner.y + y, inner.width, 1);
+    render_line(buf, at, Line::from_iter(spans));
+}
+
+fn draw_columns_head(buf: &mut Buffer, inner: Rect, year: i32, theme: &Theme) {
+    let accent = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let year = year.to_string();
+    let cells = [("", accent), (year.as_str(), accent), ("All time", accent)];
+    draw_columns(buf, inner, 0, cells);
+}
+
+/// One of the numbers on its own, for the year being read and for all time.
+fn draw_record(buf: &mut Buffer, body: Rect, record: Record, app: &App, theme: &Theme) {
+    let Some(chat) = app.chats.get(app.chat) else {
+        return;
+    };
+    let year = app.date.year();
+    let stats = chat.stats();
+    let empty = Totals::default();
+    let this_year = stats.years.get(&year).unwrap_or(&empty);
+    let longest = |found: Option<(String, String)>| {
+        let (length, when) = found.unwrap_or_else(|| ("none".into(), String::new()));
+        vec![length, when]
+    };
+    let labels: &[&str] = match record {
+        Record::Laughs => &["Laughs", "Funny", "Decent funny"],
+        Record::Slang => &["Slang", "Most used"],
+        Record::LongestChat => &["Longest chat"],
+        Record::LongestStreak => &["Longest streak"],
+    };
+    let [a, b] = [(this_year, false), (&stats.all, true)].map(|(t, with_year)| match record {
+        Record::Laughs => [t.laughs, t.funny, t.decent].map(short_number).to_vec(),
+        Record::Slang => {
+            let mut lines = vec![short_number(t.slang_total())];
+            lines.extend(top_slang::<4>(&t.slang, 22));
+            lines
+        }
+        Record::LongestChat => longest(t.sitting.map(|s| (s.length(), s.when(with_year)))),
+        Record::LongestStreak => longest(t.streak.map(|s| (s.length(), s.when(with_year)))),
+    });
+    // Without the empty lines at the end.
+    let filled = |lines: &[String]| {
+        lines
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .map_or(0, |i| i + 1)
+    };
+    let rows = filled(&a).max(filled(&b));
+
+    let (w, h) = (
+        DETAILS_W.min(body.width),
+        (rows as u16 + 3).min(body.height),
+    );
+    let rect = Rect::new(
+        body.x + (body.width - w) / 2,
+        body.y + (body.height - h) / 2,
+        w,
+        h,
+    );
+    draw_box(buf, rect, Style::default().fg(theme.line));
+    let inner = Rect::new(rect.x + 2, rect.y + 1, w - 4, h - 2);
+    let muted = Style::default().fg(theme.muted);
+    let ink = Style::default().fg(theme.ink);
+    draw_columns_head(buf, inner, year, theme);
+    for (i, (a, b)) in a.iter().zip(&b).take(rows).enumerate() {
+        let label = labels.get(i).copied().unwrap_or("");
+        let cells = [(label, muted), (a.as_str(), ink), (b.as_str(), ink)];
+        draw_columns(buf, inner, 1 + i as u16, cells);
     }
 }
 
@@ -737,25 +781,7 @@ fn draw_info(buf: &mut Buffer, body: Rect, app: &App, theme: &Theme) {
     });
     let muted = Style::default().fg(theme.muted);
     let ink = Style::default().fg(theme.ink);
-    let accent = Style::default()
-        .fg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    let mut row = |y: u16, cells: [(&str, Style); 3]| {
-        let spans = cells
-            .into_iter()
-            .zip([15, 24, 0])
-            .map(|((text, style), w)| Span::styled(format!("{text:<w$}"), style));
-        let at = Rect::new(inner.x, inner.y + y, inner.width, 1);
-        render_line(buf, at, Line::from_iter(spans));
-    };
-    row(
-        0,
-        [
-            ("", muted),
-            (&year.to_string(), accent),
-            ("All time", accent),
-        ],
-    );
+    draw_columns_head(buf, inner, year, theme);
     let labels = [
         "Messages",
         "Characters",
@@ -769,10 +795,8 @@ fn draw_info(buf: &mut Buffer, body: Rect, app: &App, theme: &Theme) {
     for (i, label) in labels.into_iter().enumerate() {
         let style = if label.is_empty() { muted } else { ink };
         let [a, b] = &columns;
-        row(
-            1 + i as u16,
-            [(label, muted), (&a[i], style), (&b[i], style)],
-        );
+        let cells = [(label, muted), (a[i].as_str(), style), (&b[i], style)];
+        draw_columns(buf, inner, 1 + i as u16, cells);
     }
 
     let half = (inner.width - 4) / 2;
@@ -935,6 +959,8 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
             ("y", "this year/all"),
             ("esc", "close"),
         ]
+    } else if app.record.is_some() && app.focus == Column::Preview {
+        &[("↑↓", "scroll"), (":", "commands"), ("esc", "close")]
     } else if app.focus == Column::Preview {
         &[
             ("←→", "move"),
@@ -1687,8 +1713,16 @@ mod tests {
         let text = press(&mut app, Enter);
         assert_eq!(app.date, d(2023, 1, 1));
         assert!(text.contains("decent funny 2"), "{text}");
-        assert!(text.contains("SLANG IN 2023      1"), "{text}");
-        assert!(text.contains("bc 1"), "{text}");
+        assert!(!text.contains("bc 1"), "{text}");
+        app.record = Some(Record::Slang);
+        let text = buffer_text(&render(120, 40, &mut app, &theme, None));
+        assert!(text.contains("Most used      bc 1"), "{text}");
+        app.record = Some(Record::Laughs);
+        let text = buffer_text(&render(120, 40, &mut app, &theme, None));
+        assert!(
+            text.contains(&format!("Laughs         {:<24}17", 9)),
+            "{text}"
+        );
 
         press(&mut app, Char('e'));
         for (w, h) in [(80, 20), (200, 60)] {
@@ -1738,6 +1772,18 @@ mod tests {
         );
         let (_, dream) = typed("dream");
         assert!(dream.contains("tau is dreaming"), "{dream}");
+        for (command, label, value) in [
+            ("laughs", "Decent funny", "0"),
+            ("slang", "Slang", "0"),
+            ("longest chat", "Longest chat", "3m"),
+            ("longest streak", "Longest streak", "1 day"),
+        ] {
+            let (list, shown) = typed(command);
+            assert!(list.contains(&format!("{command} ")), "{list}");
+            let row = format!("{label:<15}{value}");
+            assert!(shown.contains(&row), "missing {row}:\n{shown}");
+            assert!(shown.contains("All time"), "{shown}");
+        }
         let (_, wrong) = typed("go 1999");
         assert!(wrong.contains("no messages then"), "{wrong}");
         let (_, there) = typed("go 2020");
@@ -1817,20 +1863,15 @@ mod tests {
         let mut text = |w, h| buffer_text(&render(w, h, &mut app, &theme, None));
 
         let tall = text(120, 40);
-        for want in [
-            "ALL TIME",
-            "Messages           6",
-            "LONGEST CHAT IN 2022",
-            "3m",
-            "12 Sep, 21:14 to 21:17",
-            "LONGEST STREAK IN 2022",
-            "1 day",
-        ] {
+        for want in ["ALL TIME", "Messages           6"] {
             assert!(tall.contains(want), "missing {want}:\n{tall}");
         }
-        let short = text(120, 24);
+        for moved in ["LAUGHS", "SLANG", "LONGEST"] {
+            assert!(!tall.contains(moved), "{moved} is a command now:\n{tall}");
+        }
+        let short = text(120, 20);
         assert!(
-            short.contains("ALL TIME") && !short.contains("LONGEST"),
+            short.contains("ALL TIME") && short.matches("Characters").count() == 1,
             "{short}"
         );
         assert!(!text(90, 38).contains("ALL TIME"));

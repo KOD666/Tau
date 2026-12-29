@@ -144,6 +144,11 @@ pub struct ThemeSource {
 }
 
 impl ThemeSource {
+    /// Whether the terminal can show any color, not just its own sixteen.
+    pub fn truecolor(&self) -> bool {
+        self.truecolor
+    }
+
     pub fn new(path: Option<PathBuf>) -> Self {
         let colorterm = std::env::var("COLORTERM").ok();
         let xdg = std::env::var("XDG_STATE_HOME").ok();

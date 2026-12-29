@@ -17,6 +17,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 
 use scrollback::app::{Action, App};
+use scrollback::backdrop::Backdrop;
 use scrollback::model::Chat;
 use scrollback::onboard::{self, OpenAction, OpenScreen, SidesAction, SidesScreen};
 use scrollback::parse::{DateOrder, Parsed};
@@ -48,6 +49,7 @@ OPTIONS:
                         daily streak for every year, laughs and slang, then exit
     --songs DIR         Directory of songs to play alongside days
     --dates ORDER       Date order for ambiguous dates: dmy, mdy, or ymd
+    --bg NAME           Background: clear (default), stars, doodles or sky
     --theme FILE        Path to a Caelestia scheme.json file
     -h, --help          Print this help and exit
     -V, --version       Print version and exit
@@ -66,6 +68,7 @@ KEYS:
     g                   Jump to the busiest day of the current year
     : or Ctrl-p         Command list: type to filter, Enter runs
     c / v / w           Heat wall, versus, wrapped
+    b                   Next background
     n / N               Next or previous funny moment (7 or more 😂 🤣)
     e                   List funny moments; Tab sorts, y keeps to this year
     Space               Toggle song playback
@@ -85,6 +88,7 @@ struct Config {
     files: Vec<PathBuf>,
     demo: bool,
     stats: bool,
+    backdrop: Backdrop,
     songs: Option<PathBuf>,
     dates: Option<DateOrder>,
     theme: Option<PathBuf>,
@@ -112,6 +116,7 @@ where
     let mut files = Vec::new();
     let mut demo = false;
     let mut stats = false;
+    let mut backdrop = Backdrop::default();
     let mut songs = None;
     let mut dates = None;
     let mut theme = None;
@@ -122,6 +127,13 @@ where
             Short('V') | Long("version") => return Ok(Cli::Version),
             Long("demo") => demo = true,
             Long("stats") => stats = true,
+            Long("bg") => {
+                let name = parser.value()?;
+                let found = name.to_str().and_then(Backdrop::from_name);
+                backdrop = found.ok_or_else(|| {
+                    anyhow::anyhow!("invalid --bg value: expected clear, stars, doodles or sky")
+                })?;
+            }
             Long("songs") => songs = Some(PathBuf::from(parser.value()?)),
             Long("theme") => theme = Some(PathBuf::from(parser.value()?)),
             Long("dates") => {
@@ -148,6 +160,7 @@ where
         files,
         demo,
         stats,
+        backdrop,
         songs,
         dates,
         theme,
@@ -529,6 +542,10 @@ fn run_loop(
 
         if last_theme_check.elapsed() >= THEME_CHECK_INTERVAL {
             last_theme_check = Instant::now();
+            if reading && session.app.backdrop.twinkles() {
+                session.app.beat = session.app.beat.wrapping_add(1);
+                dirty = true;
+            }
             if theme_source.refresh() {
                 dirty = true;
             }
@@ -580,6 +597,8 @@ fn run() -> anyhow::Result<()> {
 
             let mut player = Player::new(config.songs);
             let mut theme_source = ThemeSource::new(config.theme);
+            session.app.truecolor = theme_source.truecolor();
+            session.app.set_backdrop(config.backdrop);
             let mut terminal = ratatui::init();
             let hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
@@ -716,6 +735,7 @@ mod tests {
                 files: Vec::new(),
                 demo: true,
                 stats: false,
+                backdrop: Backdrop::Clear,
                 songs: Some(PathBuf::from("/music")),
                 dates: None,
                 theme: Some(PathBuf::from("/tmp/scheme.json")),
@@ -768,6 +788,7 @@ mod tests {
                 files: vec![PathBuf::from("a.txt"), PathBuf::from("b.zip")],
                 demo: false,
                 stats: false,
+                backdrop: Backdrop::Clear,
                 songs: Some(PathBuf::from("tracks")),
                 dates: Some(DateOrder::Mdy),
                 theme: None,
@@ -790,6 +811,13 @@ mod tests {
         let err = parse_args(args(&["scrollback", "a.txt", "--dates", "xyz"])).unwrap_err();
         assert!(err.to_string().contains("xyz"));
         assert!(err.to_string().contains("dmy"));
+    }
+
+    #[test]
+    fn background_flag() {
+        let cli = parse_args(args(&["tau", "--bg", "Sky"])).unwrap();
+        assert!(matches!(cli, Cli::Run(c) if c.backdrop == Backdrop::Sky));
+        assert!(parse_args(args(&["tau", "--bg", "beach"])).is_err());
     }
 
     #[test]

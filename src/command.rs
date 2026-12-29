@@ -13,11 +13,15 @@ use crate::ui::{draw_box, fill_bg, render_line, scroll_window, selection_style, 
 pub(crate) const PANEL_W: u16 = 42;
 
 /// Name as typed, then what it does. `YEAR` and `DATE` stand for what you add.
-pub(crate) const COMMANDS: [(&str, &str); 15] = [
+pub(crate) const COMMANDS: [(&str, &str); 19] = [
     ("heat", "every day of every year"),
     ("versus", "you against them"),
     ("wrapped", "the year as cards"),
     ("wrapped YEAR", "another year's cards"),
+    ("bg clear", "see-through"),
+    ("bg stars", "see-through, stars"),
+    ("bg doodles", "see-through, symbols"),
+    ("bg sky", "follows the clock"),
     ("go DATE", "2024, 2024-03, 2024-03-10"),
     ("funny", "list of funny moments"),
     ("next", "next funny moment"),
@@ -174,6 +178,8 @@ mod tests {
     fn filters_by_name_then_by_meaning() {
         assert_eq!(typed("").matches().len(), COMMANDS.len());
         assert_eq!(typed("he").matches()[0].0, "heat");
+        assert_eq!(typed("stars").matches()[0].0, "bg stars");
+        assert_eq!(typed("clock").matches()[0].0, "bg sky");
         assert!(typed("zzz").matches().is_empty());
     }
 

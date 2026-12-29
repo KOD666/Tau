@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod backdrop;
 pub mod command;
 pub mod fun;
 pub mod import;

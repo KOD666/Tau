@@ -4,6 +4,7 @@ use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::backdrop::Backdrop;
 use crate::command::{self, Palette};
 use crate::fun::Moment;
 use crate::model::Chat;
@@ -97,6 +98,11 @@ pub struct App {
     pub(crate) view_age: f32,
     /// The open command list.
     pub(crate) palette: Option<Palette>,
+    pub backdrop: Backdrop,
+    /// Whether the terminal can show the colors of the sky.
+    pub truecolor: bool,
+    /// Goes up every second while stars are showing.
+    pub beat: u32,
     /// Message to bring on screen at the next draw.
     jump: Option<usize>,
     /// The message last jumped to, with the date and scroll position it was shown at.
@@ -279,6 +285,9 @@ impl App {
             view: None,
             view_age: 0.0,
             palette: None,
+            backdrop: Backdrop::default(),
+            truecolor: true,
+            beat: 0,
             jump: None,
             jumped: None,
             preview_rows: 0,
@@ -352,6 +361,11 @@ impl App {
             KeyCode::Char('c') => self.run("heat"),
             KeyCode::Char('v') => self.run("versus"),
             KeyCode::Char('w') => self.run("wrapped"),
+            KeyCode::Char('b') => {
+                self.set_backdrop(self.backdrop.next());
+                self.notice = Some(format!("background: {}", self.backdrop.name()));
+                Action::None
+            }
             KeyCode::Char(' ') => Action::ToggleSong,
             KeyCode::Left | KeyCode::Char('f' | 'h') => {
                 self.focus = match self.focus {
@@ -432,6 +446,10 @@ impl App {
 
     fn run_from_palette(&mut self, command: &str) -> Action {
         let action = self.run(command);
+        if command.starts_with("bg ") && self.notice.is_none() {
+            // Stays open, to try one background after another.
+            return action;
+        }
         match self.notice.take() {
             // The list covers part of the footer's job, so it shows what went wrong.
             Some(error) => {
@@ -465,6 +483,14 @@ impl App {
                 match year.filter(|y| chat.stats().years.contains_key(y)) {
                     Some(year) => self.show(View::Wrapped { year, card: 0 }),
                     None => self.notice = Some("no messages in that year".into()),
+                }
+            }
+            "bg" => {
+                if let Some(backdrop) = Backdrop::from_name(rest) {
+                    self.set_backdrop(backdrop);
+                    if self.backdrop != backdrop {
+                        self.notice = Some("sky needs a truecolor terminal".into());
+                    }
                 }
             }
             "go" => match command::parse_days(rest) {
@@ -503,6 +529,14 @@ impl App {
         Action::None
     }
 
+    pub fn set_backdrop(&mut self, backdrop: Backdrop) {
+        self.backdrop = if backdrop == Backdrop::Sky && !self.truecolor {
+            Backdrop::Clear
+        } else {
+            backdrop
+        };
+    }
+
     fn close_all(&mut self) {
         self.info = false;
         self.funny = None;
@@ -536,6 +570,7 @@ impl App {
             KeyCode::Char('c') => return self.run("heat"),
             KeyCode::Char('v') => return self.run("versus"),
             KeyCode::Char('w') => return self.run("wrapped"),
+            KeyCode::Char('b') => self.set_backdrop(self.backdrop.next()),
             _ => match view.key(code, chat) {
                 Outcome::Stay => {}
                 Outcome::Replay => self.view_age = 0.0,

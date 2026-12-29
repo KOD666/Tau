@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Column, FunnySort, RowKind};
+use crate::backdrop::{self, Backdrop};
 use crate::command;
 use crate::fun::{self, Slang};
 use crate::model::Chat;
@@ -209,9 +210,11 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>
         body.width -= side_w + 1;
     }
 
+    let hour = |app: &App| app.clock_minutes().map_or(12.0, |m| m as f32 / 60.0);
     if let (Some(view), Some(chat)) = (&app.view, app.chats.get(app.chat)) {
         let year = app.date.year();
         views::draw(buf, body, view, chat, year, app.view_age, theme);
+        backdrop::paint(buf, area, full, app.backdrop, hour(app), app.beat, theme);
         let crumb = Line::from(vec![
             Span::styled("τ  ", Style::default().fg(theme.accent)),
             Span::styled(
@@ -224,6 +227,7 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>
         render_line(buf, top, crumb.style(Modifier::BOLD));
     } else {
         draw_reading(buf, area, body, app, theme);
+        backdrop::paint(buf, area, full, app.backdrop, hour(app), app.beat, theme);
         if app.info {
             draw_info(buf, body, app, theme);
         }
@@ -237,6 +241,9 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>
         command::draw(buf, side, palette, theme);
     }
     draw_footer(buf, bottom, app, theme);
+    if app.backdrop == Backdrop::Sky {
+        backdrop::fill_popups(buf, area, theme);
+    }
 }
 
 fn draw_reading(buf: &mut Buffer, area: Rect, body: Rect, app: &mut App, theme: &Theme) {
@@ -900,6 +907,7 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
             ("c", "heat wall"),
             ("v", "versus"),
             ("w", "wrapped"),
+            ("b", "background"),
         ]
     } else {
         &[("←→", "move"), ("↑↓", "choose"), ("esc", "close")]
@@ -1677,6 +1685,34 @@ mod tests {
         assert!(wrong.contains("no messages then"), "{wrong}");
         let (_, there) = typed("go 2020");
         assert!(there.contains("older memory here"), "{there}");
+    }
+
+    #[test]
+    fn backgrounds_never_change_the_text() {
+        let theme = Theme::fallback();
+        let mut app = sample_app();
+        app.chats[0].me = Some(0);
+        app.info = true;
+        let plain = render(120, 40, &mut app, &theme, None);
+        assert!(plain.content().iter().all(|c| c.bg == Color::Reset));
+        for kind in [Backdrop::Stars, Backdrop::Doodles, Backdrop::Sky] {
+            app.set_backdrop(kind);
+            let buf = render(120, 40, &mut app, &theme, None);
+            let mut added = 0;
+            for (a, b) in plain.content().iter().zip(buf.content()) {
+                if a.symbol() == " " {
+                    added += usize::from(b.symbol() != " ");
+                } else {
+                    assert_eq!(a.symbol(), b.symbol());
+                }
+            }
+            assert!(added > 10, "{kind:?} added {added}");
+            let filled = buf.content().iter().all(|c| c.bg != Color::Reset);
+            assert_eq!(filled, kind == Backdrop::Sky);
+        }
+        app.truecolor = false;
+        app.set_backdrop(Backdrop::Sky);
+        assert_eq!(app.backdrop, Backdrop::Clear);
     }
 
     #[test]

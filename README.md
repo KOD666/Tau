@@ -89,6 +89,7 @@ tau chat.zip --songs ~/Music
 
 - `--demo` — open built-in sample chats (cannot be combined with file arguments)
 - `--stats` — print message totals, the longest chat and the longest daily streak, overall and per year, plus laughs and slang, then exit; needs a file or `--demo`, and can be piped
+- `--bg clear|stars|doodles|sky` — background to start with. All but `sky` keep the terminal see-through; `sky` follows the time of the message you're on and needs truecolor
 - `--songs DIR` — directory of per-year songs named `<year>.<mp3|m4a|ogg|opus|flac|wav>`; toggle playback with `Space` (uses an unnamed IPC pair with `mpv`, no socket file on disk)
 - `--dates dmy|mdy|ymd` — override date order when dates are ambiguous; if guessed, the footer notes `dates read as <order>, change with --dates` until you press a key
 - `--theme FILE` — path to a Caelestia `scheme.json` file (defaults to `$XDG_STATE_HOME/caelestia/scheme.json` or `~/.local/state/caelestia/scheme.json`)
@@ -113,6 +114,7 @@ Files given on the command line are loaded before the terminal enters the altern
 | `c` | Heat wall: every day of every year, `Enter` reads the day |
 | `v` | Versus: two people compared in seven rounds, `y` for this year only |
 | `w` | Wrapped: the year as cards, `←→` cards, `↑↓` years |
+| `b` | Next background |
 | `n` / `N` | Jump to the next or previous funny moment |
 | `e` | List funny moments: `Enter` goes there, `Tab` changes the sorting, `y` keeps to this year |
 | `g` | Jump to the busiest day of the current year |

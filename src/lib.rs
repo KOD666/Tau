@@ -3,6 +3,7 @@
 pub mod app;
 pub mod backdrop;
 pub mod command;
+pub mod dna;
 pub mod fun;
 pub mod import;
 pub mod model;

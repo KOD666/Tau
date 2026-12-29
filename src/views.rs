@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{display_text, wrap_text};
+use crate::dna;
 use crate::fun;
 use crate::model::Chat;
 use crate::receipt;
@@ -37,6 +38,10 @@ pub(crate) enum View {
         year: Option<i32>,
         /// First line shown, when it doesn't all fit.
         top: usize,
+    },
+    Dna {
+        week: usize,
+        sides: [u16; 2],
     },
 }
 
@@ -75,23 +80,39 @@ fn year_span(chat: &Chat) -> Option<(i32, i32)> {
 }
 
 impl View {
-    /// The two people to compare: the sender on the right, as in the chat.
-    pub fn versus(chat: &Chat) -> Option<View> {
+    /// The two who wrote most: the sender on the right, as in the chat.
+    fn pair(chat: &Chat) -> Option<[u16; 2]> {
         let people = &chat.stats().all.people;
         let mut order: Vec<u16> = people.keys().copied().collect();
         order.sort_by_key(|i| std::cmp::Reverse(people[i].messages));
         let right = chat.me.filter(|me| order.contains(me));
         let right = right.or(order.get(1).copied())?;
         let left = order.into_iter().find(|&i| i != right)?;
-        Some(View::Versus {
+        Some([left, right])
+    }
+
+    pub fn versus(chat: &Chat) -> Option<View> {
+        Self::pair(chat).map(|[left, right]| View::Versus {
             left,
             right,
             this_year: false,
         })
     }
 
+    /// Opens on the week of `date`.
+    pub fn dna(chat: &Chat, date: NaiveDate) -> Option<View> {
+        let week = dna::week_at(chat, date).min(dna::last_week(chat));
+        Self::pair(chat).map(|sides| View::Dna { week, sides })
+    }
+
+    /// Whether it opens with an animation.
     pub fn animates(&self) -> bool {
-        !matches!(self, View::Heat { .. })
+        !matches!(self, View::Heat { .. } | View::Dna { .. })
+    }
+
+    /// Whether it keeps moving for as long as someone is there.
+    pub fn turns(&self) -> bool {
+        matches!(self, View::Dna { .. })
     }
 
     /// The key that opens this screen, and closes it again.
@@ -101,6 +122,7 @@ impl View {
             View::Versus { .. } => 'v',
             View::Wrapped { .. } => 'w',
             View::Receipt { .. } => 'r',
+            View::Dna { .. } => 'x',
         }
     }
 
@@ -132,6 +154,13 @@ impl View {
                 (":", "commands"),
                 ("esc", "close"),
             ],
+            View::Dna { .. } => &[
+                ("←→", "week"),
+                ("PgUp/PgDn", "half a year"),
+                ("enter", "read"),
+                (":", "commands"),
+                ("esc", "close"),
+            ],
         }
     }
 
@@ -144,6 +173,7 @@ impl View {
             View::Versus { .. } => "Versus, all years".into(),
             View::Wrapped { year, .. } => format!("Wrapped {year}"),
             View::Receipt { year: None, .. } => "Receipt".into(),
+            View::Dna { .. } => "Chat DNA".into(),
             View::Receipt { year: Some(y), .. } => format!("Receipt {y}"),
         }
     }
@@ -246,6 +276,20 @@ impl View {
                 }
                 Outcome::Stay
             }
+            View::Dna { week, .. } => {
+                let weeks = match code {
+                    KeyCode::Enter => {
+                        return dna::first_day(chat, *week).map_or(Outcome::Stay, Outcome::Read);
+                    }
+                    KeyCode::Left | KeyCode::Char('f' | 'h') => -1,
+                    KeyCode::Right | KeyCode::Char('j' | 'l') => 1,
+                    KeyCode::PageUp => -26,
+                    KeyCode::PageDown => 26,
+                    _ => return Outcome::Stay,
+                };
+                *week = week.saturating_add_signed(weeks).min(dna::last_week(chat));
+                Outcome::Stay
+            }
         }
     }
 }
@@ -276,11 +320,12 @@ pub(crate) fn draw(buf: &mut Buffer, rect: Rect, view: &mut View, scene: &Scene)
         &mut View::Wrapped { year, card } => {
             draw_wrapped(buf, rect, &cards(chat, year), card, age, theme);
         }
+        &mut View::Dna { week, sides } => dna::draw(buf, rect, week, sides, scene),
         View::Receipt { year, top } => receipt::draw(buf, rect, chat, *year, top, age, theme),
     }
 }
 
-fn center(buf: &mut Buffer, rect: Rect, y: u16, text: &str, style: Style) {
+pub(crate) fn center(buf: &mut Buffer, rect: Rect, y: u16, text: &str, style: Style) {
     if y >= rect.bottom() {
         return;
     }
@@ -982,6 +1027,25 @@ mod tests {
                 card: last
             }
         );
+    }
+
+    #[test]
+    fn dna_opens_on_the_week_being_read_and_reads_it() {
+        let chat = chat();
+        let day = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+        let mut view = View::dna(&chat, day).unwrap();
+        assert!(matches!(
+            view,
+            View::Dna {
+                week: 1,
+                sides: [0, 1]
+            }
+        ));
+        view.key(KeyCode::PageDown, &chat);
+        assert!(matches!(view, View::Dna { week: 1, .. }));
+        view.key(KeyCode::Left, &chat);
+        let first = NaiveDate::from_ymd_opt(2023, 12, 31).unwrap();
+        assert_eq!(view.key(KeyCode::Enter, &chat), Outcome::Read(first));
     }
 
     #[test]

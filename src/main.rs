@@ -68,7 +68,7 @@ KEYS:
     i                   All the numbers, who talked, and this day in earlier years
     g                   Jump to the busiest day of the current year
     : or Ctrl-p         Command list: type to filter, Enter runs
-    c / v / w / r       Heat wall, versus, wrapped, receipt
+    c / v / w / r / x   Heat wall, versus, wrapped, receipt, DNA
     b                   Next background
     p                   Show or hide the pet
     n / N               Next or previous funny moment (7 or more 😂 🤣)

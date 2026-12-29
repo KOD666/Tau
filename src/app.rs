@@ -16,6 +16,8 @@ const DEFAULT_PAGE_STEP: usize = 10;
 /// Time between frames when something glides, and when it only has to look alive.
 const SMOOTH: Duration = Duration::from_millis(25);
 const LIVELY: Duration = Duration::from_millis(100);
+/// Seconds without a key before things that keep moving stop, to spare the battery.
+const STILL_AFTER: u32 = 60;
 const CLOCK_EASE_SECS: f64 = 0.09;
 /// A pause this long starts a new run, with its own name and time.
 const RUN_GAP_MINUTES: i64 = 5;
@@ -107,6 +109,8 @@ pub struct App {
     pub truecolor: bool,
     /// Goes up every second while a chat is open.
     pub beat: u32,
+    /// Seconds since the last key.
+    idle: u32,
     /// Whether the pet is out, what it makes of the message being read, and for how long.
     pub pet: bool,
     pub(crate) mood: Option<Mood>,
@@ -296,6 +300,7 @@ impl App {
             backdrop: Backdrop::default(),
             truecolor: true,
             beat: 0,
+            idle: 0,
             pet: true,
             mood: None,
             mood_age: 0.0,
@@ -315,6 +320,7 @@ impl App {
         }
 
         self.notice = None;
+        self.idle = 0;
 
         if k.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -373,6 +379,7 @@ impl App {
             KeyCode::Char('v') => self.run("versus"),
             KeyCode::Char('w') => self.run("wrapped"),
             KeyCode::Char('r') => self.run("receipt"),
+            KeyCode::Char('x') => self.run("dna"),
             KeyCode::Char('b') => {
                 self.set_backdrop(self.backdrop.next());
                 self.notice = Some(format!("background: {}", self.backdrop.name()));
@@ -498,6 +505,10 @@ impl App {
                     None => self.notice = Some("no messages in that year".into()),
                 }
             }
+            "dna" => match View::dna(chat, self.date) {
+                Some(view) => self.show(view),
+                None => self.notice = Some("dna needs two people".into()),
+            },
             "receipt" => {
                 let year = (!rest.is_empty()).then(|| rest.parse().ok());
                 match year {
@@ -591,6 +602,7 @@ impl App {
             KeyCode::Char('v') => return self.run("versus"),
             KeyCode::Char('w') => return self.run("wrapped"),
             KeyCode::Char('r') => return self.run("receipt"),
+            KeyCode::Char('x') => return self.run("dna"),
             KeyCode::Char('b') => self.set_backdrop(self.backdrop.next()),
             _ => match view.key(code, chat) {
                 Outcome::Stay => {}
@@ -794,15 +806,17 @@ impl App {
     /// Called every second while a chat is open; says whether that changed the screen.
     pub fn second(&mut self) -> bool {
         self.beat = self.beat.wrapping_add(1);
+        self.idle = self.idle.saturating_add(1);
         self.backdrop.twinkles() || (self.pet && self.view.is_none())
     }
 
     /// Time until the next frame, or `None` when nothing moves.
     pub fn pace(&self) -> Option<Duration> {
         let awake = self.pet && self.view.is_none() && self.mood.is_some();
+        let turning = self.view.is_some_and(|v| v.turns());
         if self.animating() {
             Some(SMOOTH)
-        } else if awake && self.mood_age < pet::LIVELY {
+        } else if (awake && self.mood_age < pet::LIVELY) || (turning && self.idle < STILL_AFTER) {
             Some(LIVELY)
         } else {
             None
@@ -1374,6 +1388,19 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["a", "b", "▣ IMG-1.jpg", "▣ Media omitted"]);
+    }
+
+    #[test]
+    fn dna_turns_until_nobody_is_there() {
+        let mut app = App::new(fixture_chats());
+        app.key(key(KeyCode::Char('x')));
+        assert_eq!(app.pace(), Some(LIVELY));
+        for _ in 0..STILL_AFTER {
+            app.second();
+        }
+        assert_eq!(app.pace(), None);
+        app.key(key(KeyCode::Left));
+        assert_eq!(app.pace(), Some(LIVELY));
     }
 
     #[test]

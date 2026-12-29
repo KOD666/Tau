@@ -116,6 +116,7 @@ Files given on the command line are loaded before the terminal enters the altern
 | `v` | Versus: two people compared in seven rounds, `y` for this year only |
 | `w` | Wrapped: the year as cards, `←→` cards, `↑↓` years |
 | `r` | Friendship receipt: `←→` for the whole chat or one year |
+| `x` | Chat DNA: a strand for each person and a rung for each week, `Enter` reads the week |
 | `b` | Next background |
 | `p` | Show or hide the pet |
 | `n` / `N` | Jump to the next or previous funny moment |

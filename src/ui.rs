@@ -943,6 +943,7 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
             ("v", "versus"),
             ("w", "wrapped"),
             ("r", "receipt"),
+            ("x", "dna"),
             ("b", "background"),
             ("p", "pet"),
         ]
@@ -1721,6 +1722,8 @@ mod tests {
         assert!(wrapped.contains("In 2021, all of you sent"), "{wrapped}");
         let (_, receipt) = typed("receipt");
         assert!(receipt.contains("open since 12 Sep 2020"), "{receipt}");
+        let (_, dna) = typed("dna");
+        assert!(dna.contains("12 Sep to 18 Sep 2022"), "{dna}");
         let (_, wrong) = typed("go 1999");
         assert!(wrong.contains("no messages then"), "{wrong}");
         let (_, there) = typed("go 2020");

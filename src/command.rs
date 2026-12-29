@@ -13,7 +13,7 @@ use crate::ui::{draw_box, fill_bg, render_line, scroll_window, selection_style, 
 pub(crate) const PANEL_W: u16 = 42;
 
 /// Name as typed, then what it does. `YEAR` and `DATE` stand for what you add.
-pub(crate) const COMMANDS: [(&str, &str); 19] = [
+pub(crate) const COMMANDS: [(&str, &str); 20] = [
     ("heat", "every day of every year"),
     ("versus", "you against them"),
     ("wrapped", "the year as cards"),
@@ -28,6 +28,7 @@ pub(crate) const COMMANDS: [(&str, &str); 19] = [
     ("prev", "previous funny moment"),
     ("busiest", "loudest day this year"),
     ("details", "all the numbers"),
+    ("pet", "show or hide the pet"),
     ("open", "another chat"),
     ("sides", "receiver and sender"),
     ("song", "play or pause"),

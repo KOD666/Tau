@@ -26,7 +26,6 @@ use scrollback::song::Player;
 use scrollback::stats;
 use scrollback::theme::{Theme, ThemeSource};
 
-const FRAME_POLL: Duration = Duration::from_millis(25);
 const PLAYING_POLL: Duration = Duration::from_millis(250);
 const PICKER_POLL: Duration = Duration::from_millis(100);
 const IDLE_POLL: Duration = Duration::from_secs(1);
@@ -69,6 +68,7 @@ KEYS:
     : or Ctrl-p         Command list: type to filter, Enter runs
     c / v / w           Heat wall, versus, wrapped
     b                   Next background
+    p                   Show or hide the pet
     n / N               Next or previous funny moment (7 or more 😂 🤣)
     e                   List funny moments; Tab sorts, y keeps to this year
     Space               Toggle song playback
@@ -484,9 +484,9 @@ fn run_loop(
             dirty = false;
         }
 
-        let animating = reading && session.app.animating();
-        let base_poll = if animating {
-            FRAME_POLL
+        let pace = session.app.pace().filter(|_| reading);
+        let base_poll = if let Some(pace) = pace {
+            pace
         } else if picker.is_some() {
             PICKER_POLL
         } else if player.is_playing() {
@@ -494,7 +494,7 @@ fn run_loop(
         } else {
             IDLE_POLL
         };
-        if !animating {
+        if pace.is_none() {
             last_frame = Instant::now();
         }
         let timeout =
@@ -530,7 +530,7 @@ fn run_loop(
                 session.load(&paths);
             }
         }
-        if animating {
+        if pace.is_some() {
             session.app.tick(last_frame.elapsed());
             last_frame = Instant::now();
             dirty = true;
@@ -542,8 +542,7 @@ fn run_loop(
 
         if last_theme_check.elapsed() >= THEME_CHECK_INTERVAL {
             last_theme_check = Instant::now();
-            if reading && session.app.backdrop.twinkles() {
-                session.app.beat = session.app.beat.wrapping_add(1);
+            if reading && session.app.second() {
                 dirty = true;
             }
             if theme_source.refresh() {

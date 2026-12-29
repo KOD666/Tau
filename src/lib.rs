@@ -8,6 +8,7 @@ pub mod import;
 pub mod model;
 pub mod onboard;
 pub mod parse;
+pub mod pet;
 pub mod picker;
 pub mod sample;
 pub mod song;

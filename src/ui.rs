@@ -13,6 +13,7 @@ use crate::command;
 use crate::fun::{self, Slang};
 use crate::model::Chat;
 use crate::parse::Kind;
+use crate::pet::{self, Pet};
 use crate::stats::{Totals, short_number};
 use crate::theme::Theme;
 use crate::views;
@@ -28,6 +29,8 @@ const FLAT_CARD_W: u16 = 42;
 const FLAT_CARD_H: u16 = 4;
 const TIME_W: u16 = 17;
 const DAY_BAR_W: u16 = 21;
+/// The shortest panel of numbers that has room for the pet.
+const PET_PANEL_H: u16 = 12;
 const DETAILS_W: u16 = 70;
 const DETAILS_H: u16 = 17;
 /// Digits drawn with box lines, which terminals join up without gaps.
@@ -271,13 +274,35 @@ fn draw_reading(buf: &mut Buffer, area: Rect, body: Rect, app: &mut App, theme: 
     draw_messages(buf, messages, area, app, theme);
     draw_card(buf, card, app, theme);
     if wide {
-        let panel = Rect::new(
+        let mut panel = Rect::new(
             card.x,
             card.bottom(),
             card.width,
             body.bottom() - card.bottom(),
         );
+        // The pet sits below at least two sections of numbers, or not at all.
+        if app.pet && panel.height >= PET_PANEL_H {
+            panel.height -= pet::H + 1;
+            let at = Rect::new(panel.x + 2, panel.bottom() + 1, pet::W - 2, pet::H);
+            draw_pet(buf, at, app, theme);
+        }
         draw_stats_panel(buf, panel, app, theme);
+    } else if app.pet && card_h == FLAT_CARD_H {
+        let at = Rect::new(body.right() - pet::W, body.y, pet::W, pet::H);
+        draw_pet(buf, at, app, theme);
+    }
+}
+
+fn draw_pet(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
+    if let (Some(mood), Some(chat)) = (app.mood, app.chats.get(app.chat)) {
+        let pet = Pet {
+            chat,
+            year: app.date.year(),
+            mood,
+            age: app.mood_age,
+            beat: app.beat,
+        };
+        pet.draw(buf, rect, theme);
     }
 }
 
@@ -299,6 +324,9 @@ fn draw_messages(buf: &mut Buffer, rect: Rect, area: Rect, app: &mut App, theme:
         Some(msg.at.time())
     });
     app.set_clock(time);
+    let mood = app.chats.get(app.chat).zip(current);
+    let mood = mood.map(|(chat, i)| pet::mood(chat, chat.day_start(app.date) + i));
+    app.set_mood(mood);
 
     let muted = Style::default().fg(theme.muted);
     let Some(chat) = app.chats.get(app.chat) else {
@@ -908,6 +936,7 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
             ("v", "versus"),
             ("w", "wrapped"),
             ("b", "background"),
+            ("p", "pet"),
         ]
     } else {
         &[("←→", "move"), ("↑↓", "choose"), ("esc", "close")]
@@ -1517,6 +1546,7 @@ mod tests {
     #[test]
     fn focused_segment_drops_its_list_over_the_messages() {
         let mut app = sample_app();
+        app.pet = false;
         let theme = Theme::fallback();
         for (focus, heading, item) in [
             (Column::Chats, "chats", "Family"),
@@ -1691,6 +1721,7 @@ mod tests {
     fn backgrounds_never_change_the_text() {
         let theme = Theme::fallback();
         let mut app = sample_app();
+        app.pet = false;
         app.chats[0].me = Some(0);
         app.info = true;
         let plain = render(120, 40, &mut app, &theme, None);
@@ -1716,8 +1747,23 @@ mod tests {
     }
 
     #[test]
+    fn the_pet_shows_where_there_is_room() {
+        let theme = Theme::fallback();
+        let mut app = sample_app();
+        let name = pet::name(&app.chats[0]);
+        for (w, h, shown) in [(132, 38, true), (80, 24, true), (80, 20, false)] {
+            let text = buffer_text(&render(w, h, &mut app, &theme, None));
+            assert_eq!(text.contains(name), shown, "{w}x{h}\n{text}");
+            assert!(text.contains("ghosted for") == shown);
+        }
+        app.pet = false;
+        assert!(!buffer_text(&render(132, 38, &mut app, &theme, None)).contains(name));
+    }
+
+    #[test]
     fn stats_panel_drops_whole_sections_and_hides_when_narrow() {
         let mut app = sample_app();
+        app.pet = false;
         let theme = Theme::fallback();
         let mut text = |w, h| buffer_text(&render(w, h, &mut app, &theme, None));
 

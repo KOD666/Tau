@@ -9,9 +9,13 @@ use crate::command::{self, Palette};
 use crate::fun::Moment;
 use crate::model::Chat;
 use crate::parse::{Kind, Message};
+use crate::pet::{self, Mood};
 use crate::views::{self, Outcome, View};
 
 const DEFAULT_PAGE_STEP: usize = 10;
+/// Time between frames when something glides, and when it only has to look alive.
+const SMOOTH: Duration = Duration::from_millis(25);
+const LIVELY: Duration = Duration::from_millis(100);
 const CLOCK_EASE_SECS: f64 = 0.09;
 /// A pause this long starts a new run, with its own name and time.
 const RUN_GAP_MINUTES: i64 = 5;
@@ -101,8 +105,12 @@ pub struct App {
     pub backdrop: Backdrop,
     /// Whether the terminal can show the colors of the sky.
     pub truecolor: bool,
-    /// Goes up every second while stars are showing.
+    /// Goes up every second while a chat is open.
     pub beat: u32,
+    /// Whether the pet is out, what it makes of the message being read, and for how long.
+    pub pet: bool,
+    pub(crate) mood: Option<Mood>,
+    pub(crate) mood_age: f32,
     /// Message to bring on screen at the next draw.
     jump: Option<usize>,
     /// The message last jumped to, with the date and scroll position it was shown at.
@@ -288,6 +296,9 @@ impl App {
             backdrop: Backdrop::default(),
             truecolor: true,
             beat: 0,
+            pet: true,
+            mood: None,
+            mood_age: 0.0,
             jump: None,
             jumped: None,
             preview_rows: 0,
@@ -366,6 +377,7 @@ impl App {
                 self.notice = Some(format!("background: {}", self.backdrop.name()));
                 Action::None
             }
+            KeyCode::Char('p') => self.run("pet"),
             KeyCode::Char(' ') => Action::ToggleSong,
             KeyCode::Left | KeyCode::Char('f' | 'h') => {
                 self.focus = match self.focus {
@@ -519,6 +531,7 @@ impl App {
                 self.close_all();
                 self.info = true;
             }
+            "pet" => self.pet = !self.pet,
             "close" => self.close_all(),
             "open" => return Action::Open,
             "sides" => return Action::Sides,
@@ -758,12 +771,37 @@ impl App {
         }
     }
 
+    pub(crate) fn set_mood(&mut self, mood: Option<Mood>) {
+        if self.mood != mood {
+            self.mood = mood;
+            self.mood_age = 0.0;
+        }
+    }
+
     /// Minutes since midnight on the clock, or `None` on a day without messages.
     pub(crate) fn clock_minutes(&self) -> Option<f64> {
         self.clock_target.and(self.clock_shown)
     }
 
-    pub fn animating(&self) -> bool {
+    /// Called every second while a chat is open; says whether that changed the screen.
+    pub fn second(&mut self) -> bool {
+        self.beat = self.beat.wrapping_add(1);
+        self.backdrop.twinkles() || (self.pet && self.view.is_none())
+    }
+
+    /// Time until the next frame, or `None` when nothing moves.
+    pub fn pace(&self) -> Option<Duration> {
+        let awake = self.pet && self.view.is_none() && self.mood.is_some();
+        if self.animating() {
+            Some(SMOOTH)
+        } else if awake && self.mood_age < pet::LIVELY {
+            Some(LIVELY)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn animating(&self) -> bool {
         let clock = self.clock_target.is_some() && self.clock_shown != self.clock_target;
         let view = self.view.is_some_and(|v| v.animates());
         clock || (view && self.view_age < views::ANIMATION)
@@ -772,6 +810,7 @@ impl App {
     /// Rolls the clock toward the current message's time, through midnight if that's nearer.
     pub fn tick(&mut self, elapsed: Duration) {
         self.view_age += elapsed.as_secs_f32();
+        self.mood_age += elapsed.as_secs_f32();
         let (Some(target), Some(shown)) = (self.clock_target, self.clock_shown) else {
             return;
         };
@@ -1327,5 +1366,18 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["a", "b", "▣ IMG-1.jpg", "▣ Media omitted"]);
+    }
+
+    #[test]
+    fn the_pet_moves_only_for_a_while_and_can_be_hidden() {
+        let mut app = App::new(fixture_chats());
+        app.set_mood(Some(Mood::Reading));
+        assert_eq!(app.pace(), Some(LIVELY));
+        app.tick(Duration::from_secs(4));
+        assert_eq!(app.pace(), None);
+        app.set_mood(Some(Mood::Shocked));
+        assert!(app.pace().is_some() && app.second());
+        app.key(key(KeyCode::Char('p')));
+        assert!(app.pace().is_none() && !app.second());
     }
 }

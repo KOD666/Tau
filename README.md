@@ -115,11 +115,16 @@ Files given on the command line are loaded before the terminal enters the altern
 | `v` | Versus: two people compared in seven rounds, `y` for this year only |
 | `w` | Wrapped: the year as cards, `←→` cards, `↑↓` years |
 | `b` | Next background |
+| `p` | Show or hide the pet |
 | `n` / `N` | Jump to the next or previous funny moment |
 | `e` | List funny moments: `Enter` goes there, `Tab` changes the sorting, `y` keeps to this year |
 | `g` | Jump to the busiest day of the current year |
 | `Space` | Toggle song playback |
 | `q` / `Esc` / `Ctrl-c` | Quit |
+
+### The pet
+
+Every chat has its own pet, picked from the chat's name. It reads along with you: it laughs near funny moments, gasps at slang, yawns at messages sent after midnight, and turns into a ghost around silences of three days or more. Its hearts show how much you laughed that year, compared with the year you laughed most.
 
 ### The numbers
 

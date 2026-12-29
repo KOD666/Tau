@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use chrono::TimeDelta;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
 use crate::parse::{Kind, Message};
 
@@ -61,6 +61,48 @@ pub fn ranked(counts: &Slang) -> Vec<(&'static str, usize)> {
     out.retain(|&(_, n)| n > 0);
     out.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     out
+}
+
+/// Something people keep saying, and what the receipt charges for it.
+pub struct Phrase {
+    pub name: &'static str,
+    pattern: &'static str,
+    pub price: &'static str,
+}
+
+pub const PHRASES: [Phrase; 4] = [
+    Phrase {
+        name: "5 min",
+        pattern: r"(?i)\b5\s*min",
+        price: "still waiting",
+    },
+    Phrase {
+        name: "good night",
+        pattern: r"(?i)\b(?:good\s*night|gn)\b",
+        price: "kept talking",
+    },
+    Phrase {
+        name: "sorry",
+        pattern: r"(?i)\bsorry\b",
+        price: "accepted",
+    },
+    Phrase {
+        name: "ok",
+        pattern: r"(?i)\bok(?:ay)?\b",
+        price: "noted",
+    },
+];
+
+/// How many messages have each of `PHRASES`.
+pub type PhraseCounts = [usize; PHRASES.len()];
+
+static PHRASE_SET: LazyLock<RegexSet> =
+    LazyLock::new(|| RegexSet::new(PHRASES.iter().map(|p| p.pattern)).expect("valid patterns"));
+
+pub fn count_phrases(text: &str, counts: &mut PhraseCounts) {
+    for i in PHRASE_SET.matches(text) {
+        counts[i] += 1;
+    }
 }
 
 pub fn laughs(msg: &Message) -> usize {

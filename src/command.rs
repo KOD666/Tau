@@ -13,11 +13,13 @@ use crate::ui::{draw_box, fill_bg, render_line, scroll_window, selection_style, 
 pub(crate) const PANEL_W: u16 = 42;
 
 /// Name as typed, then what it does. `YEAR` and `DATE` stand for what you add.
-pub(crate) const COMMANDS: [(&str, &str); 20] = [
+pub(crate) const COMMANDS: [(&str, &str); 22] = [
     ("heat", "every day of every year"),
     ("versus", "you against them"),
     ("wrapped", "the year as cards"),
     ("wrapped YEAR", "another year's cards"),
+    ("receipt", "the friendship store"),
+    ("receipt YEAR", "one year's receipt"),
     ("bg clear", "see-through"),
     ("bg stars", "see-through, stars"),
     ("bg doodles", "see-through, symbols"),

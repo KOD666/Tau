@@ -22,6 +22,7 @@ use scrollback::model::Chat;
 use scrollback::onboard::{self, OpenAction, OpenScreen, SidesAction, SidesScreen};
 use scrollback::parse::{DateOrder, Parsed};
 use scrollback::picker::{self, Picked};
+use scrollback::receipt;
 use scrollback::song::Player;
 use scrollback::stats;
 use scrollback::theme::{Theme, ThemeSource};
@@ -38,7 +39,7 @@ USAGE:
     tau                 Drop a chat onto the window, or type its path
     tau FILE... [--songs DIR] [--dates dmy|mdy|ymd] [--theme FILE]
     tau --demo [--songs DIR] [--theme FILE]
-    tau FILE... --stats [--dates dmy|mdy|ymd]
+    tau FILE... --stats | --receipt [--dates dmy|mdy|ymd]
     tau --help | -h
     tau --version | -V
 
@@ -46,6 +47,7 @@ OPTIONS:
     --demo              Open built-in sample chats
     --stats             Print message totals, the longest chat and the longest
                         daily streak for every year, laughs and slang, then exit
+    --receipt           Print the friendship as a shop receipt, then exit
     --songs DIR         Directory of songs to play alongside days
     --dates ORDER       Date order for ambiguous dates: dmy, mdy, or ymd
     --bg NAME           Background: clear (default), stars, doodles or sky
@@ -66,7 +68,7 @@ KEYS:
     i                   All the numbers, who talked, and this day in earlier years
     g                   Jump to the busiest day of the current year
     : or Ctrl-p         Command list: type to filter, Enter runs
-    c / v / w           Heat wall, versus, wrapped
+    c / v / w / r       Heat wall, versus, wrapped, receipt
     b                   Next background
     p                   Show or hide the pet
     n / N               Next or previous funny moment (7 or more 😂 🤣)
@@ -88,6 +90,7 @@ struct Config {
     files: Vec<PathBuf>,
     demo: bool,
     stats: bool,
+    receipt: bool,
     backdrop: Backdrop,
     songs: Option<PathBuf>,
     dates: Option<DateOrder>,
@@ -116,6 +119,7 @@ where
     let mut files = Vec::new();
     let mut demo = false;
     let mut stats = false;
+    let mut receipt = false;
     let mut backdrop = Backdrop::default();
     let mut songs = None;
     let mut dates = None;
@@ -127,6 +131,7 @@ where
             Short('V') | Long("version") => return Ok(Cli::Version),
             Long("demo") => demo = true,
             Long("stats") => stats = true,
+            Long("receipt") => receipt = true,
             Long("bg") => {
                 let name = parser.value()?;
                 let found = name.to_str().and_then(Backdrop::from_name);
@@ -152,14 +157,15 @@ where
         bail!("--demo cannot be used with file arguments");
     }
 
-    if stats && !demo && files.is_empty() {
-        bail!("--stats needs a chat file or --demo");
+    if (stats || receipt) && !demo && files.is_empty() {
+        bail!("--stats and --receipt need a chat file or --demo");
     }
 
     Ok(Cli::Run(Config {
         files,
         demo,
         stats,
+        receipt,
         backdrop,
         songs,
         dates,
@@ -554,7 +560,8 @@ fn run_loop(
     Ok(())
 }
 
-fn print_stats(config: &Config) -> anyhow::Result<()> {
+/// Prints the numbers or the receipt, or both, instead of opening the window.
+fn print_reports(config: &Config) -> anyhow::Result<()> {
     let chats = if config.demo {
         scrollback::sample::sample()
     } else {
@@ -565,7 +572,11 @@ fn print_stats(config: &Config) -> anyhow::Result<()> {
         }
         chats
     };
-    let reports: Vec<String> = chats.iter().map(stats::report).collect();
+    let mut reports = Vec::new();
+    for chat in &chats {
+        reports.extend(config.stats.then(|| stats::report(chat)));
+        reports.extend(config.receipt.then(|| receipt::text(chat)));
+    }
     let _ = io::stdout().write_all(reports.join("\n").as_bytes());
     Ok(())
 }
@@ -580,7 +591,7 @@ fn run() -> anyhow::Result<()> {
             let _ = writeln!(io::stdout(), "tau {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Cli::Run(config) if config.stats => print_stats(&config),
+        Cli::Run(config) if config.stats || config.receipt => print_reports(&config),
         Cli::Run(config) => {
             let mut session = Session::new(config.dates);
             if config.demo {
@@ -734,6 +745,7 @@ mod tests {
                 files: Vec::new(),
                 demo: true,
                 stats: false,
+                receipt: false,
                 backdrop: Backdrop::Clear,
                 songs: Some(PathBuf::from("/music")),
                 dates: None,
@@ -745,6 +757,7 @@ mod tests {
     #[test]
     fn stats_needs_something_to_read() {
         assert!(parse_args(args(&["tau", "--stats"])).is_err());
+        assert!(parse_args(args(&["tau", "--receipt"])).is_err());
         for ok in [["tau", "--stats", "--demo"], ["tau", "a.txt", "--stats"]] {
             let cli = parse_args(args(&ok)).unwrap();
             assert!(matches!(cli, Cli::Run(Config { stats: true, .. })));
@@ -787,6 +800,7 @@ mod tests {
                 files: vec![PathBuf::from("a.txt"), PathBuf::from("b.zip")],
                 demo: false,
                 stats: false,
+                receipt: false,
                 backdrop: Backdrop::Clear,
                 songs: Some(PathBuf::from("tracks")),
                 dates: Some(DateOrder::Mdy),

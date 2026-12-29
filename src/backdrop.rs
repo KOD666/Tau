@@ -107,6 +107,23 @@ pub fn paint(
     theme: &Theme,
 ) {
     let night = !(6.0..19.0).contains(&hour);
+    let sprinkle = match kind {
+        Backdrop::Clear => false,
+        Backdrop::Sky => night,
+        Backdrop::Stars | Backdrop::Doodles => true,
+    };
+    // Found before the sky fills in, while only what is drawn on top has a color.
+    let mut spots = Vec::new();
+    if sprinkle {
+        let clear = |x, y| buf[(x, y)].symbol() == " " && buf[(x, y)].bg == Color::Reset;
+        for y in inner.top()..inner.bottom() {
+            for x in inner.left() + ROOM..inner.right().saturating_sub(ROOM) {
+                if (x - ROOM..=x + ROOM).all(|x| clear(x, y)) {
+                    spots.push((x, y));
+                }
+            }
+        }
+    }
     if kind == Backdrop::Sky {
         for y in area.top()..area.bottom() {
             let t = f32::from(y - area.y) / f32::from(area.height.max(2) - 1);
@@ -119,22 +136,6 @@ pub fn paint(
                 if cell.fg == Color::Reset {
                     cell.set_fg(PAPER);
                 }
-            }
-        }
-    }
-    let sprinkle = match kind {
-        Backdrop::Clear => false,
-        Backdrop::Sky => night,
-        Backdrop::Stars | Backdrop::Doodles => true,
-    };
-    if !sprinkle {
-        return;
-    }
-    let mut spots = Vec::new();
-    for y in inner.top()..inner.bottom() {
-        for x in inner.left() + ROOM..inner.right().saturating_sub(ROOM) {
-            if (x - ROOM..=x + ROOM).all(|x| buf[(x, y)].symbol() == " ") {
-                spots.push((x, y));
             }
         }
     }

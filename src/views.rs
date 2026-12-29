@@ -1,4 +1,4 @@
-//! Full-window screens over the chat: the heat wall, versus and wrapped.
+//! Full-window screens over the chat.
 
 use chrono::{Datelike, NaiveDate, TimeDelta};
 use ratatui::buffer::Buffer;
@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{display_text, wrap_text};
 use crate::fun;
 use crate::model::Chat;
+use crate::receipt;
 use crate::stats::{Person, Totals, short_number};
 use crate::theme::{Theme, blend};
 use crate::ui::{
@@ -31,6 +32,22 @@ pub(crate) enum View {
         year: i32,
         card: usize,
     },
+    Receipt {
+        /// The whole chat when there is none.
+        year: Option<i32>,
+        /// First line shown, when it doesn't all fit.
+        top: usize,
+    },
+}
+
+/// What the screens are drawn from.
+pub(crate) struct Scene<'a> {
+    pub chat: &'a Chat,
+    /// The year being read.
+    pub year: i32,
+    /// Seconds since the screen opened or changed.
+    pub age: f32,
+    pub theme: &'a Theme,
 }
 
 /// What a key did in a view.
@@ -48,7 +65,7 @@ pub(crate) enum Outcome {
 pub(crate) const ANIMATION: f32 = 1.4;
 
 /// Fast at first, then settling.
-fn ease(t: f32) -> f32 {
+pub(crate) fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
@@ -77,6 +94,16 @@ impl View {
         !matches!(self, View::Heat { .. })
     }
 
+    /// The key that opens this screen, and closes it again.
+    pub fn letter(&self) -> char {
+        match self {
+            View::Heat { .. } => 'c',
+            View::Versus { .. } => 'v',
+            View::Wrapped { .. } => 'w',
+            View::Receipt { .. } => 'r',
+        }
+    }
+
     pub fn keys(&self) -> &'static [(&'static str, &'static str)] {
         match self {
             View::Heat { .. } => &[
@@ -99,6 +126,12 @@ impl View {
                 (":", "commands"),
                 ("esc", "close"),
             ],
+            View::Receipt { .. } => &[
+                ("←→", "all/each year"),
+                ("↑↓", "scroll"),
+                (":", "commands"),
+                ("esc", "close"),
+            ],
         }
     }
 
@@ -110,6 +143,8 @@ impl View {
             } => format!("Versus {year}"),
             View::Versus { .. } => "Versus, all years".into(),
             View::Wrapped { year, .. } => format!("Wrapped {year}"),
+            View::Receipt { year: None, .. } => "Receipt".into(),
+            View::Receipt { year: Some(y), .. } => format!("Receipt {y}"),
         }
     }
 
@@ -190,22 +225,41 @@ impl View {
                 }
                 Outcome::Replay
             }
+            View::Receipt { year, top } => {
+                // The whole chat comes first, then every year.
+                let years = chat.years().into_iter().map(|(y, _)| Some(y));
+                let slips: Vec<Option<i32>> = std::iter::once(None).chain(years).collect();
+                let at = slips.iter().position(|y| y == year).unwrap_or(0);
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => *top = top.saturating_sub(1),
+                    // Kept in range when it is drawn.
+                    KeyCode::Down | KeyCode::Char('d') => *top += 1,
+                    KeyCode::Left | KeyCode::Char('f' | 'h') if at > 0 => {
+                        (*year, *top) = (slips[at - 1], 0);
+                        return Outcome::Replay;
+                    }
+                    KeyCode::Right | KeyCode::Char('j' | 'l') if at + 1 < slips.len() => {
+                        (*year, *top) = (slips[at + 1], 0);
+                        return Outcome::Replay;
+                    }
+                    _ => {}
+                }
+                Outcome::Stay
+            }
         }
     }
 }
 
-pub(crate) fn draw(
-    buf: &mut Buffer,
-    rect: Rect,
-    view: &View,
-    chat: &Chat,
-    year: i32,
-    age: f32,
-    theme: &Theme,
-) {
-    match *view {
-        View::Heat { cursor } => draw_heat(buf, rect, chat, cursor, theme),
-        View::Versus {
+pub(crate) fn draw(buf: &mut Buffer, rect: Rect, view: &mut View, scene: &Scene) {
+    let &Scene {
+        chat,
+        year,
+        age,
+        theme,
+    } = scene;
+    match view {
+        &mut View::Heat { cursor } => draw_heat(buf, rect, chat, cursor, theme),
+        &mut View::Versus {
             left,
             right,
             this_year,
@@ -219,9 +273,10 @@ pub(crate) fn draw(
             };
             draw_versus(buf, rect, chat, totals, [left, right], age, theme);
         }
-        View::Wrapped { year, card } => {
+        &mut View::Wrapped { year, card } => {
             draw_wrapped(buf, rect, &cards(chat, year), card, age, theme);
         }
+        View::Receipt { year, top } => receipt::draw(buf, rect, chat, *year, top, age, theme),
     }
 }
 
@@ -235,7 +290,7 @@ fn center(buf: &mut Buffer, rect: Rect, y: u16, text: &str, style: Style) {
     render_line(buf, at, Line::from(Span::styled(text, style)));
 }
 
-fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, style: Style) {
+pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, style: Style) {
     let at = Rect::new(x, y, text.width() as u16, 1).intersection(buf.area);
     render_line(buf, at, Line::from(Span::styled(text, style)));
 }

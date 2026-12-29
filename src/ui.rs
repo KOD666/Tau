@@ -16,7 +16,7 @@ use crate::parse::Kind;
 use crate::pet::{self, Pet};
 use crate::stats::{Totals, short_number};
 use crate::theme::Theme;
-use crate::views;
+use crate::views::{self, Scene};
 
 const MONTH_NAMES: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -214,9 +214,16 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>
     }
 
     let hour = |app: &App| app.clock_minutes().map_or(12.0, |m| m as f32 / 60.0);
-    if let (Some(view), Some(chat)) = (&app.view, app.chats.get(app.chat)) {
+    if let (Some(view), Some(chat)) = (&mut app.view, app.chats.get(app.chat)) {
         let year = app.date.year();
-        views::draw(buf, body, view, chat, year, app.view_age, theme);
+        let scene = Scene {
+            chat,
+            year,
+            age: app.view_age,
+            theme,
+        };
+        views::draw(buf, body, view, &scene);
+        let title = view.title(year);
         backdrop::paint(buf, area, full, app.backdrop, hour(app), app.beat, theme);
         let crumb = Line::from(vec![
             Span::styled("τ  ", Style::default().fg(theme.accent)),
@@ -225,7 +232,7 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>
                 Style::default().fg(theme.ink),
             ),
             Span::styled(" › ", Style::default().fg(theme.muted)),
-            Span::styled(view.title(year), Style::default().fg(theme.ink)),
+            Span::styled(title, Style::default().fg(theme.ink)),
         ]);
         render_line(buf, top, crumb.style(Modifier::BOLD));
     } else {
@@ -935,6 +942,7 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
             ("c", "heat wall"),
             ("v", "versus"),
             ("w", "wrapped"),
+            ("r", "receipt"),
             ("b", "background"),
             ("p", "pet"),
         ]
@@ -1711,6 +1719,8 @@ mod tests {
         );
         let (_, wrapped) = typed("wrapped 2021");
         assert!(wrapped.contains("In 2021, all of you sent"), "{wrapped}");
+        let (_, receipt) = typed("receipt");
+        assert!(receipt.contains("open since 12 Sep 2020"), "{receipt}");
         let (_, wrong) = typed("go 1999");
         assert!(wrong.contains("no messages then"), "{wrong}");
         let (_, there) = typed("go 2020");

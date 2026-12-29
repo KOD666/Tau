@@ -372,6 +372,7 @@ impl App {
             KeyCode::Char('c') => self.run("heat"),
             KeyCode::Char('v') => self.run("versus"),
             KeyCode::Char('w') => self.run("wrapped"),
+            KeyCode::Char('r') => self.run("receipt"),
             KeyCode::Char('b') => {
                 self.set_backdrop(self.backdrop.next());
                 self.notice = Some(format!("background: {}", self.backdrop.name()));
@@ -497,6 +498,17 @@ impl App {
                     None => self.notice = Some("no messages in that year".into()),
                 }
             }
+            "receipt" => {
+                let year = (!rest.is_empty()).then(|| rest.parse().ok());
+                match year {
+                    None => self.show(View::Receipt { year: None, top: 0 }),
+                    Some(Some(year)) if chat.stats().years.contains_key(&year) => {
+                        let year = Some(year);
+                        self.show(View::Receipt { year, top: 0 });
+                    }
+                    Some(_) => self.notice = Some("no messages in that year".into()),
+                }
+            }
             "bg" => {
                 if let Some(backdrop) = Backdrop::from_name(rest) {
                     self.set_backdrop(backdrop);
@@ -573,16 +585,12 @@ impl App {
         let (Some(view), Some(chat)) = (&mut self.view, self.chats.get(self.chat)) else {
             return Action::None;
         };
-        let same = match view {
-            View::Heat { .. } => 'c',
-            View::Versus { .. } => 'v',
-            View::Wrapped { .. } => 'w',
-        };
         match code {
-            KeyCode::Char(c) if c == same => self.view = None,
+            KeyCode::Char(c) if c == view.letter() => self.view = None,
             KeyCode::Char('c') => return self.run("heat"),
             KeyCode::Char('v') => return self.run("versus"),
             KeyCode::Char('w') => return self.run("wrapped"),
+            KeyCode::Char('r') => return self.run("receipt"),
             KeyCode::Char('b') => self.set_backdrop(self.backdrop.next()),
             _ => match view.key(code, chat) {
                 Outcome::Stay => {}

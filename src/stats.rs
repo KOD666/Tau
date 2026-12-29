@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
 
-use crate::fun::{self, Moment, Slang};
+use crate::fun::{self, Moment, PhraseCounts, Slang};
 use crate::model::Chat;
 use crate::parse::{Kind, Message};
 
@@ -58,6 +58,7 @@ struct Said<'a> {
     chars: usize,
     laughs: usize,
     slang: Slang,
+    phrases: PhraseCounts,
     starts_day: bool,
     reply: Option<TimeDelta>,
 }
@@ -68,6 +69,7 @@ pub struct Totals {
     /// Characters typed; attachments add none.
     pub chars: usize,
     pub slang: Slang,
+    pub phrases: PhraseCounts,
     /// 😂 and 🤣.
     pub laughs: usize,
     pub funny: usize,
@@ -157,6 +159,9 @@ impl Totals {
         for (total, n) in self.slang.iter_mut().zip(said.slang) {
             *total += n;
         }
+        for (total, n) in self.phrases.iter_mut().zip(said.phrases) {
+            *total += n;
+        }
         let hour = said.msg.at.hour();
         self.hours[hour as usize % 24] += 1;
 
@@ -214,12 +219,14 @@ impl Stats {
                 chars: 0,
                 laughs: fun::laughs(msg),
                 slang: Slang::default(),
+                phrases: PhraseCounts::default(),
                 starts_day: true,
                 reply: None,
             };
             if msg.kind == Kind::Text {
                 said.chars = msg.text.chars().count();
                 fun::count_slang(&msg.text, &mut said.slang);
+                fun::count_phrases(&msg.text, &mut said.phrases);
             }
             if let Some(prev) = i.checked_sub(1).map(|i| &messages[i]) {
                 let wait = msg.at - prev.at;

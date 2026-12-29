@@ -10,6 +10,7 @@ pub mod onboard;
 pub mod parse;
 pub mod pet;
 pub mod picker;
+pub mod receipt;
 pub mod sample;
 pub mod song;
 pub mod stats;

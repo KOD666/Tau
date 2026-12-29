@@ -124,7 +124,7 @@ pub(crate) fn scroll_window(selected: usize, total: usize, visible: usize) -> us
         .min(total.saturating_sub(visible))
 }
 
-fn fmt_mmss(secs: f64) -> String {
+pub(crate) fn fmt_mmss(secs: f64) -> String {
     let total = if secs.is_finite() && secs > 0.0 {
         secs.floor() as u64
     } else {
@@ -221,6 +221,7 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>
             year,
             age: app.view_age,
             theme,
+            song,
         };
         views::draw(buf, body, view, &scene);
         let title = view.title(year);
@@ -944,6 +945,7 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
             ("w", "wrapped"),
             ("r", "receipt"),
             ("x", "dna"),
+            ("m", "mixtape"),
             ("b", "background"),
             ("p", "pet"),
         ]
@@ -1724,10 +1726,37 @@ mod tests {
         assert!(receipt.contains("open since 12 Sep 2020"), "{receipt}");
         let (_, dna) = typed("dna");
         assert!(dna.contains("12 Sep to 18 Sep 2022"), "{dna}");
+        let (_, tape) = typed("tape");
+        assert!(
+            tape.contains("SIDE A") && tape.contains("blank tape"),
+            "{tape}"
+        );
         let (_, wrong) = typed("go 1999");
         assert!(wrong.contains("no messages then"), "{wrong}");
         let (_, there) = typed("go 2020");
         assert!(there.contains("older memory here"), "{there}");
+    }
+
+    #[test]
+    fn a_playing_tape_shows_the_song_at_every_point_and_size() {
+        let theme = Theme::fallback();
+        let mut app = sample_app();
+        app.view = Some(views::View::Tape);
+        for (at, length) in [(0.0, 0.0), (75.0, 268.0), (300.0, 268.0), (f64::NAN, 1.0)] {
+            let song = SongView {
+                label: "2022.mp3",
+                playing: true,
+                at,
+                length,
+            };
+            for (w, h) in [(80, 20), (132, 38)] {
+                let text = buffer_text(&render(w, h, &mut app, &theme, Some(&song)));
+                assert!(
+                    text.contains("2022  2022.mp3") && text.contains("▶ "),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub mod receipt;
 pub mod sample;
 pub mod song;
 pub mod stats;
+pub mod tape;
 pub mod theme;
 pub mod ui;
 pub mod views;

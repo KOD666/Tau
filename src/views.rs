@@ -14,9 +14,11 @@ use crate::fun;
 use crate::model::Chat;
 use crate::receipt;
 use crate::stats::{Person, Totals, short_number};
+use crate::tape;
 use crate::theme::{Theme, blend};
 use crate::ui::{
-    month_short, person_color, render_line, scroll_window, truncate_ellipsis, weekday_short,
+    SongView, month_short, person_color, render_line, scroll_window, truncate_ellipsis,
+    weekday_short,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub(crate) enum View {
         week: usize,
         sides: [u16; 2],
     },
+    Tape,
 }
 
 /// What the screens are drawn from.
@@ -53,6 +56,8 @@ pub(crate) struct Scene<'a> {
     /// Seconds since the screen opened or changed.
     pub age: f32,
     pub theme: &'a Theme,
+    /// None when tau was started without songs.
+    pub song: Option<&'a SongView<'a>>,
 }
 
 /// What a key did in a view.
@@ -64,6 +69,9 @@ pub(crate) enum Outcome {
     Close,
     Quit,
     Read(NaiveDate),
+    /// Go this many years on or back.
+    Year(isize),
+    ToggleSong,
 }
 
 /// How long the opening animations take, in seconds.
@@ -107,7 +115,7 @@ impl View {
 
     /// Whether it opens with an animation.
     pub fn animates(&self) -> bool {
-        !matches!(self, View::Heat { .. } | View::Dna { .. })
+        !matches!(self, View::Heat { .. } | View::Dna { .. } | View::Tape)
     }
 
     /// Whether it keeps moving for as long as someone is there.
@@ -123,6 +131,7 @@ impl View {
             View::Wrapped { .. } => 'w',
             View::Receipt { .. } => 'r',
             View::Dna { .. } => 'x',
+            View::Tape => 'm',
         }
     }
 
@@ -154,6 +163,12 @@ impl View {
                 (":", "commands"),
                 ("esc", "close"),
             ],
+            View::Tape => &[
+                ("space", "play/pause"),
+                ("←→", "year"),
+                (":", "commands"),
+                ("esc", "close"),
+            ],
             View::Dna { .. } => &[
                 ("←→", "week"),
                 ("PgUp/PgDn", "half a year"),
@@ -174,6 +189,7 @@ impl View {
             View::Wrapped { year, .. } => format!("Wrapped {year}"),
             View::Receipt { year: None, .. } => "Receipt".into(),
             View::Dna { .. } => "Chat DNA".into(),
+            View::Tape => format!("Mixtape {year}"),
             View::Receipt { year: Some(y), .. } => format!("Receipt {y}"),
         }
     }
@@ -276,6 +292,12 @@ impl View {
                 }
                 Outcome::Stay
             }
+            View::Tape => match code {
+                KeyCode::Char(' ') | KeyCode::Enter => Outcome::ToggleSong,
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('f' | 'h' | 'k') => Outcome::Year(-1),
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('j' | 'l' | 'd') => Outcome::Year(1),
+                _ => Outcome::Stay,
+            },
             View::Dna { week, .. } => {
                 let weeks = match code {
                     KeyCode::Enter => {
@@ -300,6 +322,7 @@ pub(crate) fn draw(buf: &mut Buffer, rect: Rect, view: &mut View, scene: &Scene)
         year,
         age,
         theme,
+        ..
     } = scene;
     match view {
         &mut View::Heat { cursor } => draw_heat(buf, rect, chat, cursor, theme),
@@ -321,6 +344,7 @@ pub(crate) fn draw(buf: &mut Buffer, rect: Rect, view: &mut View, scene: &Scene)
             draw_wrapped(buf, rect, &cards(chat, year), card, age, theme);
         }
         &mut View::Dna { week, sides } => dna::draw(buf, rect, week, sides, scene),
+        View::Tape => tape::draw(buf, rect, scene),
         View::Receipt { year, top } => receipt::draw(buf, rect, chat, *year, top, age, theme),
     }
 }

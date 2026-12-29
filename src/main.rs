@@ -69,6 +69,7 @@ KEYS:
     g                   Jump to the busiest day of the current year
     : or Ctrl-p         Command list: type to filter, Enter runs
     c / v / w / r / x   Heat wall, versus, wrapped, receipt, DNA
+    m                   Mixtape: the year's song on a cassette
     b                   Next background
     p                   Show or hide the pet
     n / N               Next or previous funny moment (7 or more 😂 🤣)
@@ -490,6 +491,7 @@ fn run_loop(
             dirty = false;
         }
 
+        session.app.playing = player.is_playing();
         let pace = session.app.pace().filter(|_| reading);
         let base_poll = if let Some(pace) = pace {
             pace

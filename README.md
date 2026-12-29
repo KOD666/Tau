@@ -117,6 +117,7 @@ Files given on the command line are loaded before the terminal enters the altern
 | `w` | Wrapped: the year as cards, `←→` cards, `↑↓` years |
 | `r` | Friendship receipt: `←→` for the whole chat or one year |
 | `x` | Chat DNA: a strand for each person and a rung for each week, `Enter` reads the week |
+| `m` | Mixtape: the year's song on a cassette, `Space` plays it, `←→` changes the year |
 | `b` | Next background |
 | `p` | Show or hide the pet |
 | `n` / `N` | Jump to the next or previous funny moment |

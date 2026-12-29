@@ -109,6 +109,8 @@ pub struct App {
     pub truecolor: bool,
     /// Goes up every second while a chat is open.
     pub beat: u32,
+    /// Whether a song is playing.
+    pub playing: bool,
     /// Seconds since the last key.
     idle: u32,
     /// Whether the pet is out, what it makes of the message being read, and for how long.
@@ -300,6 +302,7 @@ impl App {
             backdrop: Backdrop::default(),
             truecolor: true,
             beat: 0,
+            playing: false,
             idle: 0,
             pet: true,
             mood: None,
@@ -380,6 +383,7 @@ impl App {
             KeyCode::Char('w') => self.run("wrapped"),
             KeyCode::Char('r') => self.run("receipt"),
             KeyCode::Char('x') => self.run("dna"),
+            KeyCode::Char('m') => self.run("tape"),
             KeyCode::Char('b') => {
                 self.set_backdrop(self.backdrop.next());
                 self.notice = Some(format!("background: {}", self.backdrop.name()));
@@ -505,6 +509,7 @@ impl App {
                     None => self.notice = Some("no messages in that year".into()),
                 }
             }
+            "tape" => self.show(View::Tape),
             "dna" => match View::dna(chat, self.date) {
                 Some(view) => self.show(view),
                 None => self.notice = Some("dna needs two people".into()),
@@ -603,6 +608,7 @@ impl App {
             KeyCode::Char('w') => return self.run("wrapped"),
             KeyCode::Char('r') => return self.run("receipt"),
             KeyCode::Char('x') => return self.run("dna"),
+            KeyCode::Char('m') => return self.run("tape"),
             KeyCode::Char('b') => self.set_backdrop(self.backdrop.next()),
             _ => match view.key(code, chat) {
                 Outcome::Stay => {}
@@ -610,6 +616,8 @@ impl App {
                 Outcome::Close => self.view = None,
                 Outcome::Quit => return Action::Quit,
                 Outcome::Read(day) => self.read(day),
+                Outcome::Year(delta) => self.move_year(delta),
+                Outcome::ToggleSong => return Action::ToggleSong,
             },
         }
         Action::None
@@ -816,7 +824,10 @@ impl App {
         let turning = self.view.is_some_and(|v| v.turns());
         if self.animating() {
             Some(SMOOTH)
-        } else if (awake && self.mood_age < pet::LIVELY) || (turning && self.idle < STILL_AFTER) {
+        } else if (awake && self.mood_age < pet::LIVELY)
+            || (turning && self.idle < STILL_AFTER)
+            || (self.playing && self.view == Some(View::Tape))
+        {
             Some(LIVELY)
         } else {
             None
@@ -1388,6 +1399,20 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["a", "b", "▣ IMG-1.jpg", "▣ Media omitted"]);
+    }
+
+    #[test]
+    fn the_tape_plays_changes_years_and_turns_only_with_a_song() {
+        let mut app = App::new(fixture_chats());
+        app.key(key(KeyCode::Char('m')));
+        assert_eq!(app.key(key(KeyCode::Char(' '))), Action::ToggleSong);
+        app.key(key(KeyCode::Left));
+        assert_eq!(app.date.year(), 2021);
+        assert_eq!((app.view, app.pace()), (Some(View::Tape), None));
+        app.playing = true;
+        assert_eq!(app.pace(), Some(LIVELY));
+        app.key(key(KeyCode::Char('m')));
+        assert_eq!(app.view, None);
     }
 
     #[test]

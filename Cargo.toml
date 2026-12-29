@@ -17,6 +17,7 @@ regex = "1"
 unicode-width = "0.2"
 lexopt = "0.3"
 anyhow = "1"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -56,7 +56,7 @@ Export **without media** (`tau` only reads the chat text, even inside `.zip` arc
 
 Run `tau` on its own and it walks you through:
 
-1. **Drop your chat** onto the window, or type its path and press `Enter`. `Tab` opens the demo instead.
+1. **Drop your chat** onto the window, click the box (or press `Ctrl-o`) to pick it in your file explorer, or type its path and press `Enter`. `Tab` opens the demo instead.
 2. **Set the sides.** The receiver's messages stay on the left, the sender's on the right. `↑↓` swaps them (or picks the sender in a group), `←→` moves between the two names, and typing renames.
 3. **Read.** The card shows the date and time of the message you're on, and rolls to the new time as you scroll.
 
@@ -108,6 +108,7 @@ Files given on the command line are loaded before the terminal enters the altern
 | `o` | Open another chat (or just drop it on the window) |
 | `s` | Set the receiver and the sender |
 | `i` | Show all the numbers, who talked, and this day in earlier years |
+| `Ctrl-o` | Browse for a file, on the first screen |
 | `n` / `N` | Jump to the next or previous funny moment |
 | `e` | List funny moments: `Enter` goes there, `Tab` changes the sorting, `y` keeps to this year |
 | `g` | Jump to the busiest day of the current year |

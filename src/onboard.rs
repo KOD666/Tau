@@ -4,8 +4,10 @@ use std::path::PathBuf;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::Rect;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -13,7 +15,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::model::Chat;
 use crate::theme::Theme;
 use crate::ui::{
-    draw_box, draw_frame, draw_keys, person_color, render_line, truncate_ellipsis, truncate_start,
+    big_enough, draw_box, draw_frame, draw_keys, person_color, render_line, truncate_ellipsis,
+    truncate_start,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +26,8 @@ pub enum OpenAction {
     Leave,
     Quit,
     Load(Vec<PathBuf>),
+    /// Pick a file in the system's file window.
+    Browse,
     Demo,
 }
 
@@ -32,6 +37,11 @@ pub struct OpenScreen {
     pub input: String,
     pub error: Option<String>,
     pub loading: bool,
+    /// The system's file window is open.
+    pub browsing: bool,
+    hover: bool,
+    /// Where the drop area was last drawn, for clicks.
+    zone: Rect,
 }
 
 fn is_ctrl(k: &KeyEvent, letter: char) -> bool {
@@ -51,6 +61,9 @@ impl OpenScreen {
             self.input.clear();
             return OpenAction::None;
         }
+        if is_ctrl(&k, 'o') {
+            return OpenAction::Browse;
+        }
         match k.code {
             KeyCode::Esc => return OpenAction::Leave,
             KeyCode::Tab => return OpenAction::Demo,
@@ -63,6 +76,14 @@ impl OpenScreen {
                 self.input.push(c);
             }
             _ => {}
+        }
+        OpenAction::None
+    }
+
+    pub fn mouse(&mut self, m: MouseEvent) -> OpenAction {
+        self.hover = self.zone.contains(Position::new(m.column, m.row));
+        if self.hover && m.kind == MouseEventKind::Down(MouseButton::Left) {
+            return OpenAction::Browse;
         }
         OpenAction::None
     }
@@ -340,62 +361,80 @@ fn draw_title(buf: &mut Buffer, rect: Rect, step: &str, theme: &Theme) {
         buf,
         rect,
         Line::from(vec![
-            Span::styled("tau", bold),
+            Span::styled("τ", bold),
             Span::styled(format!("  {step}"), Style::default().fg(theme.ink)),
         ]),
     );
-    let badge = "read-only, offline";
-    let w = (badge.width() as u16).min(rect.width);
-    render_line(
-        buf,
-        Rect::new(rect.right() - w, rect.y, w, 1),
-        Line::from(Span::styled(badge, Style::default().fg(theme.muted))),
-    );
 }
 
-pub fn draw_open(f: &mut Frame, screen: &OpenScreen, theme: &Theme) {
+/// The tau logo, for roomy windows and for small ones.
+const LOGO: [&str; 9] = [
+    "  ▗▟█████████████",
+    " ▟█▀▀▀▀███▀▀▀▀▀▀▀",
+    "▐▛     ███       ",
+    "▝      ███       ",
+    "       ███       ",
+    "       ███       ",
+    "       ███     ▗▖",
+    "       ▜██▙  ▗▟▛ ",
+    "        ▀█████▀  ",
+];
+const SMALL_LOGO: [&str; 5] = [
+    " ▟████████",
+    "▟▘  ██    ",
+    "    ██    ",
+    "    ██  ▗▖",
+    "    ▝███▛ ",
+];
+
+pub fn draw_open(f: &mut Frame, screen: &mut OpenScreen, theme: &Theme) {
     let area = f.area();
     let buf = f.buffer_mut();
-    let Some((top, body, bottom)) = draw_frame(buf, area, theme) else {
+    screen.zone = Rect::default();
+    if !big_enough(buf, area, theme) {
         return;
-    };
-    draw_title(buf, top, "open a chat", theme);
-    draw_keys(
-        buf,
-        bottom,
-        &[
-            ("enter", "open"),
-            ("tab", "try the demo"),
-            ("ctrl-u", "clear"),
-            ("esc", "leave"),
-        ],
-        theme,
-    );
+    }
 
     let ink = Style::default().fg(theme.ink);
     let muted = Style::default().fg(theme.muted);
     let accent = Style::default().fg(theme.accent);
-    let block = centered(body, 62, 12);
-    let zone = Rect::new(block.x, block.y, block.width, 7.min(block.height));
-    draw_box(buf, zone, accent);
-    center_line(
-        buf,
-        zone,
-        zone.y + 2,
-        vec![Span::styled(
-            "Drop your exported chat onto this window",
-            ink.add_modifier(Modifier::BOLD),
-        )],
-    );
-    center_line(
-        buf,
-        zone,
-        zone.y + 4,
-        vec![Span::styled("zip   txt   md   pdf", muted)],
-    );
+    let bold = Modifier::BOLD;
+    // Roomier when the window allows it.
+    let air = u16::from(area.height >= 30);
+    let logo: &[&str] = if air == 1 { &LOGO } else { &SMALL_LOGO };
+    let block = centered(area, 62, logo.len() as u16 + 14 + 4 * air);
 
-    let field = Rect::new(block.x + 1, zone.bottom() + 1, block.width - 2, 1);
-    let label = "or type its path  ";
+    let mut y = block.y;
+    for (i, line) in logo.iter().enumerate() {
+        let shade = theme.accent_fade(i as f32 / (logo.len() - 1) as f32);
+        let line = Span::styled(*line, Style::default().fg(shade));
+        center_line(buf, block, y, vec![line]);
+        y += 1;
+    }
+    y += 1 + air;
+    let tagline = "Your chats, year by year. Offline.";
+    center_line(buf, block, y, vec![Span::styled(tagline, muted)]);
+    y += 2 + air;
+
+    let zone = Rect::new(block.x, y, block.width, 5 + 2 * air);
+    screen.zone = zone;
+    let active = screen.hover || screen.browsing;
+    let border = if active { theme.accent } else { theme.line };
+    draw_box(buf, zone, Style::default().fg(border));
+    let click = if active { accent } else { muted };
+    for (i, span) in [
+        Span::styled("Drop your exported chat here", ink.add_modifier(bold)),
+        Span::styled("or click to browse", click),
+        Span::styled("zip  txt  md  pdf", muted),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        center_line(buf, zone, zone.y + 1 + air + i as u16, vec![span]);
+    }
+
+    let field = Rect::new(block.x + 2, zone.bottom() + 1, block.width - 4, 1);
+    let label = "Path  ";
     let room = usize::from(field.width).saturating_sub(label.width() + 1);
     render_line(
         buf,
@@ -407,24 +446,42 @@ pub fn draw_open(f: &mut Frame, screen: &OpenScreen, theme: &Theme) {
         ]),
     );
 
-    let status = Rect::new(block.x + 1, field.y + 2, block.width - 2, 2);
-    if screen.loading {
-        render_line(
-            buf,
-            status,
-            Line::from(Span::styled("reading the chat…", accent)),
-        );
-    } else if let Some(error) = &screen.error {
-        let style = accent.add_modifier(Modifier::BOLD);
-        for (i, text) in crate::app::wrap_text(error, usize::from(status.width))
-            .into_iter()
-            .take(2)
-            .enumerate()
-        {
-            let row = Rect::new(status.x, status.y + i as u16, status.width, 1);
-            render_line(buf, row, Line::from(Span::styled(text, style)));
-        }
+    let status = Rect::new(field.x, field.y + 2, field.width, 2);
+    let (text, style) = if screen.loading {
+        ("reading the chat…", accent)
+    } else if screen.browsing {
+        ("choose a chat in the file window…", accent)
+    } else {
+        let error = screen.error.as_deref().unwrap_or("");
+        (error, accent.add_modifier(bold))
+    };
+    let lines = crate::app::wrap_text(text, usize::from(status.width));
+    for (row, text) in status.rows().zip(lines) {
+        render_line(buf, row, Line::from(Span::styled(text, style)));
     }
+
+    let keys = [
+        ("enter", "open"),
+        ("ctrl-o", "browse"),
+        ("tab", "demo"),
+        ("esc", "leave"),
+    ];
+    // The gap after the last hint doesn't count.
+    let w = keys
+        .iter()
+        .map(|(k, what)| k.width() + what.width() + 4)
+        .sum::<usize>()
+        - 3;
+    let bar = centered(block, w as u16, 1);
+    draw_keys(
+        buf,
+        Rect {
+            y: status.bottom(),
+            ..bar
+        },
+        &keys,
+        theme,
+    );
 }
 
 pub fn draw_sides(f: &mut Frame, screen: &SidesScreen, chat: &Chat, theme: &Theme) {
@@ -482,7 +539,7 @@ pub fn draw_sides(f: &mut Frame, screen: &SidesScreen, chat: &Chat, theme: &Them
             block.right() - half
         };
         let focused = screen.field == field;
-        let label = ["RECEIVER, on the left", "SENDER, on the right"][field];
+        let label = ["RECEIVER, LEFT", "SENDER, RIGHT"][field];
         let style = if focused {
             Style::default()
                 .fg(theme.accent)
@@ -646,18 +703,49 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_drop_area_browses_for_a_file() {
+        let theme = Theme::fallback();
+        let click = |column, row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        for (w, h) in [(80, 20), (120, 40)] {
+            let mut open = OpenScreen::default();
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw_open(f, &mut open, &theme)).unwrap();
+            let text = t.backend().to_string();
+            for want in [
+                "▟████████",
+                "Drop your exported chat here",
+                "click to browse",
+                "Path",
+                "leave",
+            ] {
+                assert!(text.contains(want), "missing {want} at {w}x{h}:\n{text}");
+            }
+            let (x, y) = (open.zone.x + 5, open.zone.y + 1);
+            assert_eq!(open.mouse(click(x, y)), OpenAction::Browse);
+            assert_eq!(open.mouse(click(0, 0)), OpenAction::None);
+        }
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(OpenScreen::default().key(ctrl_o), OpenAction::Browse);
+    }
+
+    #[test]
     fn both_screens_draw_at_every_size() {
         let theme = Theme::fallback();
         let c = chat("Jeet", &["Jeet", "Arya"]);
         let sides = SidesScreen::new(&c, None);
-        let open = OpenScreen {
+        let mut open = OpenScreen {
             input: "x".repeat(300),
             error: Some("nope ".repeat(80)),
-            loading: false,
+            ..OpenScreen::default()
         };
         for (w, h) in [(0, 0), (1, 1), (79, 20), (80, 20), (200, 60)] {
             let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-            t.draw(|f| draw_open(f, &open, &theme)).unwrap();
+            t.draw(|f| draw_open(f, &mut open, &theme)).unwrap();
             t.draw(|f| draw_sides(f, &sides, &c, &theme)).unwrap();
         }
     }

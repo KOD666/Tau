@@ -5,23 +5,29 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use chrono::Datelike;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event,
+};
 use ratatui::crossterm::execute;
 
 use scrollback::app::{Action, App};
 use scrollback::model::Chat;
 use scrollback::onboard::{self, OpenAction, OpenScreen, SidesAction, SidesScreen};
 use scrollback::parse::{DateOrder, Parsed};
+use scrollback::picker::{self, Picked};
 use scrollback::song::Player;
 use scrollback::stats;
 use scrollback::theme::{Theme, ThemeSource};
 
 const FRAME_POLL: Duration = Duration::from_millis(25);
 const PLAYING_POLL: Duration = Duration::from_millis(250);
+const PICKER_POLL: Duration = Duration::from_millis(100);
 const IDLE_POLL: Duration = Duration::from_secs(1);
 const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -61,6 +67,7 @@ KEYS:
     n / N               Next or previous funny moment (7 or more 😂 🤣)
     e                   List funny moments; Tab sorts, y keeps to this year
     Space               Toggle song playback
+    Ctrl-o              Browse for a file, on the first screen (or click the box)
     q / Esc / Ctrl-c    Quit
 ";
 
@@ -262,10 +269,9 @@ impl Session {
             }
             Err(_) => {
                 let text = String::from_utf8_lossy(&errors);
-                self.screen = Screen::Open(OpenScreen {
-                    error: Some(text.trim().to_string()),
-                    ..OpenScreen::default()
-                });
+                let mut open = OpenScreen::default();
+                open.error = Some(text.trim().to_string());
+                self.screen = Screen::Open(open);
             }
         }
     }
@@ -309,8 +315,30 @@ impl Session {
         }
     }
 
+    /// Takes what came back from the file window, as the paths to load.
+    fn picked(&mut self, picked: Picked) -> Step {
+        // Whatever was picked no longer matters once the first screen is gone.
+        let Screen::Open(open) = &mut self.screen else {
+            return Step::Continue;
+        };
+        open.browsing = false;
+        match picked {
+            Picked::Files(paths) => {
+                open.error = None;
+                open.loading = true;
+                Step::Load(paths)
+            }
+            Picked::Nothing => Step::Continue,
+            Picked::Unavailable => {
+                let text = "couldn't open a file window here, type the path instead";
+                open.error = Some(text.into());
+                Step::Continue
+            }
+        }
+    }
+
     fn draw(&mut self, frame: &mut ratatui::Frame, theme: &Theme, player: &Player) {
-        match &self.screen {
+        match &mut self.screen {
             Screen::Open(open) => onboard::draw_open(frame, open, theme),
             Screen::Sides(sides) => {
                 let chat = self.waiting.front();
@@ -330,6 +358,7 @@ impl Session {
         let open_action = match (&mut self.screen, event) {
             (Screen::Open(open), Event::Key(k)) => open.key(k),
             (Screen::Open(open), Event::Paste(text)) => open.paste(&text),
+            (Screen::Open(open), Event::Mouse(m)) => open.mouse(m),
             (Screen::Sides(sides), Event::Key(k)) => {
                 match sides.key(k) {
                     SidesAction::None => {}
@@ -376,6 +405,13 @@ impl Session {
                 self.add_demo();
                 Step::Continue
             }
+            OpenAction::Browse => {
+                if let Screen::Open(open) = &mut self.screen {
+                    open.browsing = true;
+                    open.error = None;
+                }
+                Step::Browse
+            }
             OpenAction::Load(paths) => {
                 if let Screen::Open(open) = &mut self.screen {
                     open.loading = true;
@@ -391,6 +427,8 @@ enum Step {
     Continue,
     Quit,
     ToggleSong,
+    /// Open the system's file window.
+    Browse,
     Load(Vec<PathBuf>),
 }
 
@@ -404,6 +442,8 @@ fn run_loop(
     let mut last_theme_check = Instant::now();
     let mut last_frame = Instant::now();
     let mut song_year = None;
+    let mut picker: Option<Receiver<Picked>> = None;
+    let mut mouse = false;
 
     loop {
         let reading = matches!(session.screen, Screen::Read);
@@ -411,6 +451,17 @@ fn run_loop(
             let year = session.app.date.year();
             song_year = Some(year);
             player.year_changed(year);
+        }
+
+        // Only the first screen takes clicks; elsewhere the mouse still selects text.
+        let wants_mouse = matches!(session.screen, Screen::Open(_));
+        if wants_mouse != mouse {
+            mouse = wants_mouse;
+            if mouse {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            } else {
+                execute!(io::stdout(), DisableMouseCapture)?;
+            }
         }
 
         if dirty {
@@ -421,6 +472,8 @@ fn run_loop(
         let animating = reading && session.app.animating();
         let base_poll = if animating {
             FRAME_POLL
+        } else if picker.is_some() {
+            PICKER_POLL
         } else if player.is_playing() {
             PLAYING_POLL
         } else {
@@ -431,17 +484,35 @@ fn run_loop(
         }
         let timeout =
             base_poll.min(THEME_CHECK_INTERVAL.saturating_sub(last_theme_check.elapsed()));
+        let mut step = Step::Continue;
         if event::poll(timeout)? {
             dirty = true;
-            match session.handle(event::read()?) {
-                Step::Continue => {}
-                Step::Quit => break,
-                Step::ToggleSong => player.toggle(session.app.date.year()),
-                Step::Load(paths) => {
-                    // Big exports take a moment, so say so before reading.
-                    terminal.draw(|f| session.draw(f, theme_source.current(), player))?;
-                    session.load(&paths);
+            step = session.handle(event::read()?);
+        } else if let Some(rx) = &picker {
+            let picked = match rx.try_recv() {
+                Ok(picked) => Some(picked),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Picked::Unavailable),
+            };
+            if let Some(picked) = picked {
+                picker = None;
+                dirty = true;
+                step = session.picked(picked);
+            }
+        }
+        match step {
+            Step::Continue => {}
+            Step::Quit => break,
+            Step::ToggleSong => player.toggle(session.app.date.year()),
+            Step::Browse => {
+                if picker.is_none() {
+                    picker = Some(picker::open());
                 }
+            }
+            Step::Load(paths) => {
+                // Big exports take a moment, so say so before reading.
+                terminal.draw(|f| session.draw(f, theme_source.current(), player))?;
+                session.load(&paths);
             }
         }
         if animating {
@@ -508,10 +579,15 @@ fn run() -> anyhow::Result<()> {
             let mut player = Player::new(config.songs);
             let mut theme_source = ThemeSource::new(config.theme);
             let mut terminal = ratatui::init();
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = execute!(io::stdout(), DisableMouseCapture);
+                hook(info);
+            }));
             // Bracketed paste delivers a dropped file's path in one piece.
             let _ = execute!(io::stdout(), EnableBracketedPaste);
             let result = run_loop(&mut terminal, &mut session, &mut theme_source, &mut player);
-            let _ = execute!(io::stdout(), DisableBracketedPaste);
+            let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
             ratatui::restore();
             player.stop();
             result
@@ -652,6 +728,18 @@ mod tests {
             let cli = parse_args(args(&ok)).unwrap();
             assert!(matches!(cli, Cli::Run(Config { stats: true, .. })));
         }
+    }
+
+    #[test]
+    fn a_picked_file_loads_and_a_closed_window_changes_nothing() {
+        let mut s = Session::new(None);
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(s.handle(Event::Key(ctrl_o)), Step::Browse);
+        assert_eq!(s.picked(Picked::Nothing), Step::Continue);
+        let paths = vec![PathBuf::from("a.txt")];
+        assert_eq!(s.picked(Picked::Files(paths.clone())), Step::Load(paths));
+        s.picked(Picked::Unavailable);
+        assert!(matches!(&s.screen, Screen::Open(o) if o.error.is_some() && !o.browsing));
     }
 
     #[test]

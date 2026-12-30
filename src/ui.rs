@@ -5,18 +5,23 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
+use ratatui_image::Image;
+use ratatui_image::sliced::{SignedPosition, SlicedImage};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Column, FunnySort, Record, RowKind};
 use crate::backdrop::{self, Backdrop};
 use crate::command;
 use crate::fun::{self, Slang};
+use crate::media::{
+    self, CacheKey, CachedImage, MediaEngine, MediaFilter, MediaKind, MediaRequest,
+};
 use crate::model::Chat;
 use crate::parse::Kind;
 use crate::pet::{self, Pet};
 use crate::stats::{Totals, short_number};
 use crate::theme::Theme;
-use crate::views::{self, Scene};
+use crate::views::{self, Scene, View};
 
 const MONTH_NAMES: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -31,8 +36,6 @@ const TIME_W: u16 = 17;
 const DAY_BAR_W: u16 = 21;
 /// The shortest panel of numbers that has room for the pet.
 const PET_PANEL_H: u16 = 12;
-const DETAILS_W: u16 = 70;
-const DETAILS_H: u16 = 17;
 /// Digits drawn with box lines, which terminals join up without gaps.
 const DIGITS: [[&str; 3]; 10] = [
     ["┏━┓", "┃ ┃", "┗━┛"],
@@ -200,71 +203,915 @@ pub(crate) fn draw_box(buf: &mut Buffer, rect: Rect, border: Style) {
         .render(rect, buf);
 }
 
+/// Image queued to be rendered AFTER `backdrop::paint` and overlay checks.
+struct PendingImage {
+    key: CacheKey,
+    clip: Rect,
+    /// Relative draw position inside `clip` (negative `y` slices top rows).
+    pos: SignedPosition,
+    /// If true, right-align within `clip` using the encoded image width.
+    right_align: bool,
+    /// If true, center within `clip` (fullscreen viewer & media wall tiles).
+    center: bool,
+    /// Row inside `clip` where a short fallback label should go if not ready/error.
+    fallback_y: u16,
+    fallback_label: String,
+    fallback_w: u16,
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.width > 0
+        && a.height > 0
+        && b.width > 0
+        && b.height > 0
+        && a.x < b.right()
+        && b.x < a.right()
+        && a.y < b.bottom()
+        && b.y < a.bottom()
+}
+
 pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, song: Option<&SongView>) {
+    draw_with_media(f, app, theme, song, None);
+}
+
+/// 3-row miniature of tau's curved block logo from `onboard.rs` for the T4 masthead.
+const MASTHEAD_LOGO: [&str; 3] = ["▗█████▌", "  ██   ", "  ▝██▛ "];
+const MASTHEAD_LOGO_W: u16 = 9;
+
+fn draw_masthead_logo(buf: &mut Buffer, rect: Rect, theme: &Theme) {
+    if rect.height < 3 || rect.width <= MASTHEAD_LOGO_W {
+        return;
+    }
+    for (i, line) in MASTHEAD_LOGO.iter().enumerate() {
+        let color = theme.accent_fade(i as f32 / 2.0);
+        render_line(
+            buf,
+            Rect::new(rect.x, rect.y + i as u16, 7, 1),
+            Line::from(Span::styled(
+                *line,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )),
+        );
+    }
+}
+
+/// Two-tier editorial masthead frame (`T4`) on tall windows (`height >= 24`),
+/// falling back to the compact 1-row frame on short windows like 80×20.
+fn draw_frame_masthead(buf: &mut Buffer, area: Rect, theme: &Theme) -> Option<(Rect, Rect, Rect)> {
+    if area.height < 24 {
+        return draw_frame(buf, area, theme);
+    }
+    if !big_enough(buf, area, theme) {
+        return None;
+    }
+    let style = Style::default().fg(theme.line);
+    draw_box(buf, area, style);
+    // Double hairline rule starts after the 3-row tau logo emblem.
+    let rule_start = area.x + 2 + MASTHEAD_LOGO_W;
+    for x in rule_start..area.right() - 1 {
+        buf[(x, area.y + 2)].set_symbol("═").set_style(style);
+    }
+    for x in area.x + 1..area.right() - 1 {
+        buf[(x, area.y + 4)].set_symbol("─").set_style(style);
+        buf[(x, area.bottom() - 3)].set_symbol("─").set_style(style);
+    }
+    buf[(area.right() - 1, area.y + 2)]
+        .set_symbol("╡")
+        .set_style(style);
+    for y in [area.y + 4, area.bottom() - 3] {
+        buf[(area.x, y)].set_symbol("├").set_style(style);
+        buf[(area.right() - 1, y)].set_symbol("┤").set_style(style);
+    }
+    Some((
+        Rect::new(area.x + 2, area.y + 1, area.width - 4, 3),
+        Rect::new(area.x + 2, area.y + 5, area.width - 4, area.height - 8),
+        Rect::new(area.x + 2, area.bottom() - 2, area.width - 4, 1),
+    ))
+}
+
+pub fn draw_with_media(
+    f: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    song: Option<&SongView>,
+    media: Option<&mut MediaEngine>,
+) {
     let area = f.area();
     let buf = f.buffer_mut();
     if let Some(dream) = &app.dream {
         dream.draw(buf, area, theme);
         return;
     }
-    let Some((top, full, bottom)) = draw_frame(buf, area, theme) else {
+    let Some((top, full, bottom)) = draw_frame_masthead(buf, area, theme) else {
         return;
     };
-    // The command list sits beside everything else, or over it when there's no room.
-    let mut body = full;
+
+    if let Some(msg_index) = app.fullscreen_media {
+        let mut pending = Vec::new();
+        let mut wanted = Vec::new();
+        draw_fullscreen_media(
+            buf,
+            top,
+            full,
+            app,
+            msg_index,
+            theme,
+            &mut pending,
+            &mut wanted,
+        );
+        let hour = app.clock_minutes().map_or(12.0, |m| m as f32 / 60.0);
+        backdrop::paint(buf, area, full, app.backdrop, hour, app.beat, theme);
+        draw_footer(buf, bottom, app, theme);
+        if app.backdrop == Backdrop::Sky {
+            backdrop::fill_popups(buf, area, theme);
+        }
+        if let Some(engine) = media {
+            engine.set_wanted(wanted);
+            render_pending_images(buf, &pending, &[], engine, theme);
+        }
+        return;
+    }
+
+    // Reserve the right 44-col slot for C1 command/result panel, or for A3 side preview
+    // ONLY when a real visual media message is actually visible on screen.
     let side_w = command::PANEL_W;
-    if app.palette.is_some() && full.width - side_w > 76 {
+    let can_reflow = full.width > side_w + 76;
+    let images_on = media.as_deref().is_some_and(MediaEngine::enabled);
+    let reading_plain = app.view.is_none() && !app.has_side_panel();
+    let preview_active = if reading_plain && images_on && can_reflow {
+        let wide = full.width >= CARD_W + 63;
+        let msg_w = if wide {
+            full.width - CARD_W - 3
+        } else {
+            full.width
+        };
+        let msg_h = if wide {
+            full.height
+        } else if full.height >= 16 {
+            full.height - FLAT_CARD_H
+        } else {
+            full.height - 1
+        };
+        let vis = usize::from(msg_h);
+        let total = app.rows(usize::from(msg_w)).len();
+        let max_scroll = total.saturating_sub(vis);
+        let start = app.scroll.min(max_scroll);
+        let mut lo = usize::MAX;
+        let mut hi = 0usize;
+        let mut any = false;
+        for r in app.cached_rows().iter().skip(start).take(vis) {
+            lo = lo.min(r.msg_index);
+            hi = hi.max(r.msg_index);
+            any = true;
+        }
+        any && app.chats.get(app.chat).is_some_and(|chat| {
+            let msgs = chat.day(app.date);
+            let end = hi.min(msgs.len().saturating_sub(1));
+            msgs.iter()
+                .enumerate()
+                .take(end + 1)
+                .skip(lo)
+                .any(|(_, m)| {
+                    media::parse_ref(m).is_some_and(|mr| {
+                        mr.kind.is_visual()
+                            && mr.name.is_some_and(|n| chat.media.resolve(n).is_some())
+                    })
+                })
+        })
+    } else {
+        false
+    };
+    let mut body = full;
+    if (app.has_side_panel() && can_reflow) || preview_active {
         body.width -= side_w + 1;
     }
+    let side = Rect::new(full.right() - side_w, full.y, side_w, full.height);
+    let mut overlays = Vec::new();
+    if app.has_side_panel() && !can_reflow {
+        overlays.push(side);
+    }
+    let mut pending = Vec::new();
+    let mut wanted = Vec::new();
 
     let hour = |app: &App| app.clock_minutes().map_or(12.0, |m| m as f32 / 60.0);
     if let (Some(view), Some(chat)) = (&mut app.view, app.chats.get(app.chat)) {
         let year = app.date.year();
-        let scene = Scene {
-            chat,
-            year,
-            age: app.view_age,
-            theme,
-            song,
-        };
-        views::draw(buf, body, view, &scene);
         let title = view.title(year);
+        if let View::Media {
+            filter,
+            selected,
+            cols,
+        } = view
+        {
+            draw_media_wall(
+                buf,
+                body,
+                chat,
+                app.chat,
+                filter,
+                selected,
+                cols,
+                media.as_deref(),
+                theme,
+                &mut pending,
+                &mut wanted,
+            );
+        } else {
+            let scene = Scene {
+                chat,
+                year,
+                age: app.view_age,
+                theme,
+                song,
+            };
+            views::draw(buf, body, view, &scene);
+        }
         backdrop::paint(buf, area, full, app.backdrop, hour(app), app.beat, theme);
-        let crumb = Line::from(vec![
-            Span::styled("τ  ", Style::default().fg(theme.accent)),
-            Span::styled(
-                truncate_ellipsis(&chat.name, 30),
-                Style::default().fg(theme.ink),
-            ),
-            Span::styled(" › ", Style::default().fg(theme.muted)),
-            Span::styled(title, Style::default().fg(theme.ink)),
-        ]);
-        render_line(buf, top, crumb.style(Modifier::BOLD));
+        draw_view_masthead(buf, top, &chat.name, &title, year, theme);
     } else {
-        draw_reading(buf, area, body, app, theme);
+        let preview_msg = draw_reading(buf, area, body, app, theme, preview_active);
+        if preview_active && preview_msg.is_some() {
+            draw_media_side_preview(
+                buf,
+                side,
+                app,
+                preview_msg,
+                theme,
+                &mut pending,
+                &mut wanted,
+            );
+        }
         backdrop::paint(buf, area, full, app.backdrop, hour(app), app.beat, theme);
-        if app.info {
-            draw_info(buf, body, app, theme);
+        if let Some(drop_rect) = draw_topbar(buf, top, body, app, theme, song) {
+            overlays.push(drop_rect);
         }
-        if let Some(record) = app.record {
-            draw_record(buf, body, record, app, theme);
-        }
-        if app.funny.is_some() {
-            draw_funny(buf, body, app, theme);
-        }
-        draw_topbar(buf, top, body, app, theme, song);
     }
     if let Some(palette) = &app.palette {
-        let side = Rect::new(full.right() - side_w, full.y, side_w, full.height);
         command::draw(buf, side, palette, theme);
+    } else if app.info {
+        draw_info(buf, side, app, theme);
+    } else if let Some(record) = app.record {
+        draw_record(buf, side, record, app, theme);
+    } else if app.funny.is_some() {
+        draw_funny(buf, side, app, theme);
     }
     draw_footer(buf, bottom, app, theme);
     if app.backdrop == Backdrop::Sky {
         backdrop::fill_popups(buf, area, theme);
     }
+    if let Some(engine) = media {
+        engine.set_wanted(wanted);
+        render_pending_images(buf, &pending, &overlays, engine, theme);
+    }
 }
 
-fn draw_reading(buf: &mut Buffer, area: Rect, body: Rect, app: &mut App, theme: &Theme) {
+fn draw_view_masthead(
+    buf: &mut Buffer,
+    rect: Rect,
+    chat_name: &str,
+    title: &str,
+    year: i32,
+    theme: &Theme,
+) {
+    let accent = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let muted = Style::default().fg(theme.muted);
+    let ink = Style::default().fg(theme.ink).add_modifier(Modifier::BOLD);
+    if rect.height < 3 {
+        let crumb = Line::from(vec![
+            Span::styled("τ  ", accent),
+            Span::styled(truncate_ellipsis(chat_name, 30), ink),
+            Span::styled(" › ", muted),
+            Span::styled(title, ink),
+        ]);
+        render_line(buf, Rect::new(rect.x, rect.y, rect.width, 1), crumb);
+        return;
+    }
+    draw_masthead_logo(buf, rect, theme);
+    let tx = rect.x + MASTHEAD_LOGO_W;
+    let tw = rect.width.saturating_sub(MASTHEAD_LOGO_W);
+    let upper = truncate_ellipsis(&chat_name.to_uppercase(), 34);
+    render_line(
+        buf,
+        Rect::new(tx, rect.y, tw, 1),
+        Line::from(Span::styled(upper, ink)),
+    );
+    let right = format!("{year}");
+    let rw = right.width() as u16;
+    if tw > rw + 2 {
+        render_line(
+            buf,
+            Rect::new(rect.right() - rw, rect.y, rw, 1),
+            Line::from(Span::styled(right, muted)),
+        );
+    }
+    let row2 = Line::from(Span::styled(truncate_ellipsis(title, usize::from(tw)), ink));
+    render_line(buf, Rect::new(tx, rect.y + 2, tw, 1), row2);
+}
+
+/// A3: Side preview card following the media message nearest the clock.
+#[allow(clippy::too_many_arguments)]
+fn draw_media_side_preview(
+    buf: &mut Buffer,
+    rect: Rect,
+    app: &App,
+    msg_index: Option<usize>,
+    theme: &Theme,
+    pending: &mut Vec<PendingImage>,
+    wanted: &mut Vec<MediaRequest>,
+) {
+    let muted = Style::default().fg(theme.muted);
+    let ink = Style::default().fg(theme.ink);
+    let accent = Style::default().fg(theme.accent);
+    let Some(msg_index) = msg_index else {
+        return;
+    };
+    let Some(chat) = app.chats.get(app.chat) else {
+        return;
+    };
+    let Some(msg) = chat.messages().get(msg_index) else {
+        return;
+    };
+    let Some(mref) = media::parse_ref(msg) else {
+        return;
+    };
+    let content = draw_side_panel_shell(
+        buf,
+        rect,
+        match mref.kind {
+            MediaKind::Video => "Video preview",
+            MediaKind::Sticker => "Sticker",
+            MediaKind::Gif => "GIF",
+            _ => "Preview",
+        },
+        theme,
+    );
+    if content.height < 4 || content.width == 0 {
+        return;
+    }
+    let meta_lines: u16 = if mref.caption.is_some() { 3 } else { 2 };
+    let img_h = content.height.saturating_sub(meta_lines + 1).max(1);
+    let img_area = Rect::new(content.x, content.y, content.width, img_h);
+
+    if let Some(entry) = mref.name.and_then(|n| chat.media.resolve(n)) {
+        let key = CacheKey {
+            chat: app.chat,
+            msg_index,
+            max_w: img_area.width.max(1),
+            max_h: img_area.height.max(1),
+            fullscreen: false,
+        };
+        wanted.push(MediaRequest {
+            key: key.clone(),
+            kind: mref.kind,
+            entry,
+        });
+        let label = if mref.kind == MediaKind::Video {
+            "▶ Video".into()
+        } else {
+            format!("▣ {}…", mref.kind.label())
+        };
+        pending.push(PendingImage {
+            key,
+            clip: img_area,
+            pos: SignedPosition::from((0, 0)),
+            right_align: false,
+            center: true,
+            fallback_y: img_area.y + img_area.height / 2,
+            fallback_label: label,
+            fallback_w: img_area.width,
+        });
+    }
+
+    let mut y = img_area.bottom() + 1;
+    let w = usize::from(content.width);
+    if let Some(cap) = mref.caption
+        && y < content.bottom()
+    {
+        render_line(
+            buf,
+            Rect::new(content.x, y, content.width, 1),
+            Line::from(Span::styled(
+                truncate_ellipsis(&cap.replace('\n', " "), w),
+                ink,
+            )),
+        );
+        y += 1;
+    }
+    if y < content.bottom() {
+        let sender = chat
+            .people
+            .get(usize::from(msg.who))
+            .map_or("?", String::as_str);
+        let when = msg.at.format("%d %b %Y, %H:%M");
+        render_line(
+            buf,
+            Rect::new(content.x, y, content.width, 1),
+            Line::from(Span::styled(
+                truncate_ellipsis(&format!("{sender}, {when}"), w),
+                muted,
+            )),
+        );
+        y += 1;
+    }
+    if y < content.bottom() {
+        render_line(
+            buf,
+            Rect::new(content.x, y, content.width, 1),
+            Line::from(Span::styled(
+                truncate_ellipsis("follows the message · enter open", w),
+                accent,
+            )),
+        );
+    }
+}
+
+fn render_pending_images(
+    buf: &mut Buffer,
+    pending: &[PendingImage],
+    overlays: &[Rect],
+    engine: &MediaEngine,
+    theme: &Theme,
+) {
+    let muted = Style::default()
+        .fg(theme.muted)
+        .add_modifier(Modifier::ITALIC);
+    for item in pending {
+        if overlays.iter().any(|ov| rects_intersect(item.clip, *ov)) {
+            continue;
+        }
+        let mut drew = false;
+        let mut fallback: Option<String> = None;
+        engine.with_cached(&item.key, |cached| match cached {
+            CachedImage::Sliced { proto, size, .. } => {
+                let mut pos = item.pos;
+                if item.center {
+                    pos.x = (item.clip.width.saturating_sub(size.width) / 2) as i16;
+                    pos.y = (item.clip.height.saturating_sub(size.height) / 2) as i16;
+                } else if item.right_align {
+                    pos.x = item.clip.width.saturating_sub(size.width) as i16;
+                }
+                SlicedImage::new(proto, pos).render(item.clip, buf);
+                drew = true;
+            }
+            CachedImage::Full { proto, size, .. } => {
+                let x = if item.center {
+                    item.clip.x + item.clip.width.saturating_sub(size.width) / 2
+                } else if item.right_align {
+                    item.clip.right().saturating_sub(size.width)
+                } else {
+                    item.clip.x
+                };
+                let y = if item.center {
+                    item.clip.y + item.clip.height.saturating_sub(size.height) / 2
+                } else {
+                    item.clip.y
+                };
+                let dst = Rect::new(x, y, size.width, size.height).intersection(item.clip);
+                if proto.needs_placeholder(dst).is_none() {
+                    Image::new(proto).render(dst, buf);
+                    drew = true;
+                } else {
+                    fallback = Some("window too small".into());
+                }
+            }
+            CachedImage::Error(reason) => {
+                fallback = Some(reason.clone());
+            }
+        });
+        if !drew {
+            let text = fallback.as_deref().unwrap_or(item.fallback_label.as_str());
+            let shown = truncate_ellipsis(text, usize::from(item.fallback_w));
+            let y = item.fallback_y;
+            if y >= item.clip.y && y < item.clip.bottom() {
+                let x = if item.right_align {
+                    item.clip.right().saturating_sub(shown.width() as u16)
+                } else if item.center {
+                    item.clip.x + item.clip.width.saturating_sub(shown.width() as u16) / 2
+                } else {
+                    item.clip.x
+                };
+                let w = item.clip.right().saturating_sub(x).min(item.fallback_w);
+                render_line(
+                    buf,
+                    Rect::new(x, y, w, 1),
+                    Line::from(Span::styled(shown, muted)),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_fullscreen_media(
+    buf: &mut Buffer,
+    top: Rect,
+    body: Rect,
+    app: &App,
+    msg_index: usize,
+    theme: &Theme,
+    pending: &mut Vec<PendingImage>,
+    wanted: &mut Vec<MediaRequest>,
+) {
+    let Some(chat) = app.chats.get(app.chat) else {
+        return;
+    };
+    let Some(msg) = chat.messages().get(msg_index) else {
+        return;
+    };
+    let name = chat
+        .people
+        .get(usize::from(msg.who))
+        .map_or("?", String::as_str);
+    let when = msg.at.format("%d %b %Y, %H:%M").to_string();
+    if top.height >= 3 {
+        draw_masthead_logo(buf, top, theme);
+        let tx = top.x + MASTHEAD_LOGO_W;
+        let tw = top.width.saturating_sub(MASTHEAD_LOGO_W);
+        let upper = truncate_ellipsis(&chat.name.to_uppercase(), 34);
+        render_line(
+            buf,
+            Rect::new(tx, top.y, tw, 1),
+            Line::from(Span::styled(
+                upper,
+                Style::default().fg(theme.ink).add_modifier(Modifier::BOLD),
+            )),
+        );
+        render_line(
+            buf,
+            Rect::new(tx, top.y + 2, tw, 1),
+            Line::from(Span::styled(
+                truncate_ellipsis(&format!("{name}, {when}"), usize::from(tw)),
+                Style::default().fg(theme.ink).add_modifier(Modifier::BOLD),
+            )),
+        );
+    } else {
+        let crumb = Line::from(vec![
+            Span::styled("τ  ", Style::default().fg(theme.accent)),
+            Span::styled(
+                truncate_ellipsis(&chat.name, 26),
+                Style::default().fg(theme.ink),
+            ),
+            Span::styled(" › ", Style::default().fg(theme.muted)),
+            Span::styled(
+                truncate_ellipsis(&format!("{name}, {when}"), 40),
+                Style::default().fg(theme.ink),
+            ),
+        ]);
+        render_line(buf, top, crumb.style(Modifier::BOLD));
+    }
+
+    let Some(mref) = media::parse_ref(msg) else {
+        return;
+    };
+    let cap_h = u16::from(mref.caption.is_some());
+    let img_area = Rect::new(
+        body.x,
+        body.y,
+        body.width,
+        body.height.saturating_sub(cap_h + u16::from(cap_h > 0)),
+    );
+    if let Some(caption) = mref.caption {
+        let cap_y = body.bottom().saturating_sub(1);
+        let text = truncate_ellipsis(&caption.replace('\n', " "), usize::from(body.width));
+        let x = body.x + body.width.saturating_sub(text.width() as u16) / 2;
+        render_line(
+            buf,
+            Rect::new(x, cap_y, body.right().saturating_sub(x), 1),
+            Line::from(Span::styled(text, Style::default().fg(theme.ink))),
+        );
+    }
+    if let Some(entry) = mref.name.and_then(|n| chat.media.resolve(n)) {
+        let key = CacheKey {
+            chat: app.chat,
+            msg_index,
+            max_w: img_area.width.max(1),
+            max_h: img_area.height.max(1),
+            fullscreen: true,
+        };
+        wanted.push(MediaRequest {
+            key: key.clone(),
+            kind: mref.kind,
+            entry,
+        });
+        pending.push(PendingImage {
+            key,
+            clip: img_area,
+            pos: SignedPosition::from((0, 0)),
+            right_align: false,
+            center: true,
+            fallback_y: img_area.y + img_area.height / 2,
+            fallback_label: "loading…".into(),
+            fallback_w: img_area.width,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_media_wall(
+    buf: &mut Buffer,
+    rect: Rect,
+    chat: &Chat,
+    chat_idx: usize,
+    filter: &mut MediaFilter,
+    selected: &mut usize,
+    cols_out: &mut usize,
+    media: Option<&MediaEngine>,
+    theme: &Theme,
+    pending: &mut Vec<PendingImage>,
+    wanted: &mut Vec<MediaRequest>,
+) {
+    let all_items = chat.media_items();
+    let accent = Style::default().fg(theme.accent);
+    let muted = Style::default().fg(theme.muted);
+    let ink = Style::default().fg(theme.ink);
+    if !views::media_has_any_present(all_items) {
+        let msg = "this export has no media, export again with Include media";
+        let shown = truncate_ellipsis(msg, usize::from(rect.width));
+        let y = rect.y + rect.height / 2;
+        let x = rect.x + rect.width.saturating_sub(shown.width() as u16) / 2;
+        render_line(
+            buf,
+            Rect::new(x, y, rect.right().saturating_sub(x), 1),
+            Line::from(Span::styled(shown, muted)),
+        );
+        return;
+    }
+
+    // Filter tabs with counts.
+    let counts = views::media_filter_counts(all_items);
+    let mut tab_spans = Vec::new();
+    for (i, f) in MediaFilter::ALL.into_iter().enumerate() {
+        if i > 0 {
+            tab_spans.push(Span::raw("  "));
+        }
+        let label = format!(" {} {} ", f.label(), short_number(counts[i]));
+        let style = if f == *filter {
+            Style::default()
+                .fg(theme.on_accent)
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            muted
+        };
+        tab_spans.push(Span::styled(label, style));
+    }
+    render_line(
+        buf,
+        Rect::new(rect.x, rect.y, rect.width, 1),
+        Line::from(tab_spans),
+    );
+
+    let items = views::filtered_media_items(all_items, *filter);
+    if items.is_empty() {
+        let msg = format!("no {} in this export", filter.label().to_lowercase());
+        let y = rect.y + rect.height / 2;
+        let x = rect.x + rect.width.saturating_sub(msg.width() as u16) / 2;
+        render_line(
+            buf,
+            Rect::new(x, y, rect.right().saturating_sub(x), 1),
+            Line::from(Span::styled(msg, muted)),
+        );
+        return;
+    }
+
+    if *selected >= items.len() {
+        *selected = items.len() - 1;
+    }
+
+    let grid_top = rect.y + 2;
+    let grid_h = rect.bottom().saturating_sub(grid_top);
+    if grid_h < 4 || rect.width < 16 {
+        return;
+    }
+    let gap_x: u16 = 2;
+    let cols = (usize::from(rect.width + gap_x) / 22).clamp(2, 6);
+    *cols_out = cols;
+    let tile_w = ((rect
+        .width
+        .saturating_sub(gap_x * (cols.saturating_sub(1) as u16)))
+        / cols as u16)
+        .max(12);
+    let tile_h: u16 = if grid_h <= 12 { 5 } else { 7 };
+
+    // Build month-grouped virtual rows: Heading(year, month, count) | Row(start_idx, len).
+    enum GridRow {
+        Heading(i32, u32, usize),
+        Tiles(Vec<usize>),
+    }
+    let mut rows: Vec<GridRow> = Vec::new();
+    let mut sel_row: usize = 0;
+    let mut i = 0;
+    while i < items.len() {
+        let (y, m) = (items[i].year, items[i].month);
+        let start = i;
+        while i < items.len() && (items[i].year, items[i].month) == (y, m) {
+            i += 1;
+        }
+        rows.push(GridRow::Heading(y, m, i - start));
+        let mut idx = start;
+        while idx < i {
+            let end = (idx + cols).min(i);
+            if (*selected) >= idx && (*selected) < end {
+                sel_row = rows.len();
+            }
+            rows.push(GridRow::Tiles((idx..end).collect()));
+            idx = end;
+        }
+    }
+
+    // Compute pixel/row offset for scrolling so the selected row stays visible.
+    let mut row_ys = Vec::with_capacity(rows.len());
+    let mut cur_y: usize = 0;
+    for r in &rows {
+        row_ys.push(cur_y);
+        cur_y += match r {
+            GridRow::Heading(..) => 1,
+            GridRow::Tiles(_) => usize::from(tile_h) + 1,
+        };
+    }
+    let view_h = usize::from(grid_h);
+    let sel_y = row_ys[sel_row];
+    let sel_h = usize::from(tile_h);
+    let scroll_y = if sel_y + sel_h <= view_h {
+        0
+    } else {
+        (sel_y + sel_h).saturating_sub(view_h)
+    };
+    let preload_end = scroll_y + view_h * 2;
+    let images_on = media.is_some_and(MediaEngine::enabled);
+
+    let mut ahead_wanted = Vec::new();
+    let msgs = chat.messages();
+    for (r_idx, r) in rows.iter().enumerate() {
+        let ry = row_ys[r_idx];
+        let rh = match r {
+            GridRow::Heading(..) => 1,
+            GridRow::Tiles(_) => usize::from(tile_h),
+        };
+        if ry + rh <= scroll_y || ry >= preload_end {
+            continue;
+        }
+        let on_screen = ry >= scroll_y && ry + rh <= scroll_y + view_h;
+        match r {
+            GridRow::Heading(y, m, count) => {
+                if on_screen {
+                    let sy = grid_top + (ry - scroll_y) as u16;
+                    let month_name = format!("{} {y}", month_short(*m));
+                    render_line(
+                        buf,
+                        Rect::new(rect.x, sy, rect.width, 1),
+                        Line::from(vec![
+                            Span::styled(month_name, ink.add_modifier(Modifier::BOLD)),
+                            Span::styled(format!("  {count}"), muted),
+                        ]),
+                    );
+                }
+            }
+            GridRow::Tiles(indices) => {
+                for (col, &item_idx) in indices.iter().enumerate() {
+                    let item = items[item_idx];
+                    let is_sel = item_idx == *selected;
+                    let tx = rect.x + (col as u16) * (tile_w + gap_x);
+                    let inner_w = tile_w.saturating_sub(2);
+                    let inner_h = tile_h.saturating_sub(2);
+
+                    let resolved_visual = if images_on && item.kind.is_visual() && item.present {
+                        item.name.as_deref().and_then(|n| chat.media.resolve(n))
+                    } else {
+                        None
+                    };
+
+                    if let Some(entry) = resolved_visual {
+                        let key = CacheKey {
+                            chat: chat_idx,
+                            msg_index: item.msg_index,
+                            max_w: inner_w.max(1),
+                            max_h: inner_h.max(1),
+                            fullscreen: false,
+                        };
+                        let req = MediaRequest {
+                            key: key.clone(),
+                            kind: item.kind,
+                            entry,
+                        };
+                        if on_screen {
+                            wanted.push(req);
+                        } else {
+                            ahead_wanted.push(req);
+                        }
+                        if on_screen {
+                            let sy = grid_top + (ry - scroll_y) as u16;
+                            let tile_rect = Rect::new(tx, sy, tile_w, tile_h);
+                            let border = if is_sel {
+                                accent.add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(theme.line)
+                            };
+                            draw_box(buf, tile_rect, border);
+                            let inner = Rect::new(tx + 1, sy + 1, inner_w, inner_h);
+                            let label = if item.kind == MediaKind::Video {
+                                "▶ Video".into()
+                            } else {
+                                item.kind.label().to_string()
+                            };
+                            pending.push(PendingImage {
+                                key,
+                                clip: inner,
+                                pos: SignedPosition::from((0, 0)),
+                                right_align: false,
+                                center: true,
+                                fallback_y: inner.y + inner.height / 2,
+                                fallback_label: label,
+                                fallback_w: inner.width,
+                            });
+                        }
+                    } else if on_screen {
+                        let sy = grid_top + (ry - scroll_y) as u16;
+                        let tile_rect = Rect::new(tx, sy, tile_w, tile_h);
+                        let border = if is_sel {
+                            accent.add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.line)
+                        };
+                        draw_box(buf, tile_rect, border);
+                        let inner = Rect::new(tx + 1, sy + 1, inner_w, inner_h);
+                        let text_style = if is_sel {
+                            accent.add_modifier(Modifier::BOLD)
+                        } else {
+                            ink
+                        };
+                        let top_label = if !item.present {
+                            if item.kind == MediaKind::Omitted {
+                                "Media omitted".into()
+                            } else {
+                                format!("{}, missing", item.kind.label())
+                            }
+                        } else {
+                            match item.kind {
+                                MediaKind::Voice => "▶ Voice message".into(),
+                                MediaKind::Video => "▶ Video".into(),
+                                MediaKind::Gif => "▶ GIF".into(),
+                                MediaKind::File => {
+                                    item.name.as_deref().unwrap_or("Document").to_string()
+                                }
+                                _ => item.kind.label().into(),
+                            }
+                        };
+                        render_line(
+                            buf,
+                            Rect::new(inner.x, inner.y, inner.width, 1),
+                            Line::from(Span::styled(
+                                truncate_ellipsis(&top_label, usize::from(inner.width)),
+                                text_style,
+                            )),
+                        );
+                        if inner.height >= 2
+                            && let Some(msg) = msgs.get(item.msg_index)
+                        {
+                            let date_str = msg.at.format("%d %b, %H:%M").to_string();
+                            render_line(
+                                buf,
+                                Rect::new(inner.x, inner.y + 1, inner.width, 1),
+                                Line::from(Span::styled(
+                                    truncate_ellipsis(&date_str, usize::from(inner.width)),
+                                    muted,
+                                )),
+                            );
+                        }
+                        if inner.height >= 3
+                            && let Some(sz) = item.size
+                        {
+                            render_line(
+                                buf,
+                                Rect::new(inner.x, inner.y + 2, inner.width, 1),
+                                Line::from(Span::styled(
+                                    truncate_ellipsis(
+                                        &media::format_size(sz),
+                                        usize::from(inner.width),
+                                    ),
+                                    muted,
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    wanted.extend(ahead_wanted);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_reading(
+    buf: &mut Buffer,
+    area: Rect,
+    body: Rect,
+    app: &mut App,
+    theme: &Theme,
+    show_side_marker: bool,
+) -> Option<usize> {
     // The card sits beside the messages when there's room, above them when there isn't,
     // and shrinks to one line in short windows.
     let wide = body.width >= CARD_W + 63;
@@ -286,9 +1133,15 @@ fn draw_reading(buf: &mut Buffer, area: Rect, body: Rect, app: &mut App, theme: 
     } else {
         Rect::new(body.x, card.bottom(), body.width, body.height - card_h)
     };
-    draw_messages(buf, messages, area, app, theme);
+    let preview_msg = draw_messages(buf, messages, body, area, app, theme, show_side_marker);
     draw_card(buf, card, app, theme);
     if wide {
+        // Very light vertical divider between the clock/stats/pet column and the chat.
+        let div_x = card.right() + 1;
+        let div_style = Style::default().fg(theme.line).add_modifier(Modifier::DIM);
+        for y in body.y..body.bottom() {
+            buf[(div_x, y)].set_symbol("│").set_style(div_style);
+        }
         let mut panel = Rect::new(
             card.x,
             card.bottom(),
@@ -306,6 +1159,7 @@ fn draw_reading(buf: &mut Buffer, area: Rect, body: Rect, app: &mut App, theme: 
         let at = Rect::new(body.right() - pet::W, body.y, pet::W, pet::H);
         draw_pet(buf, at, app, theme);
     }
+    preview_msg
 }
 
 fn draw_pet(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
@@ -321,7 +1175,16 @@ fn draw_pet(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
     }
 }
 
-fn draw_messages(buf: &mut Buffer, rect: Rect, area: Rect, app: &mut App, theme: &Theme) {
+#[allow(clippy::too_many_arguments)]
+fn draw_messages(
+    buf: &mut Buffer,
+    rect: Rect,
+    body: Rect,
+    area: Rect,
+    app: &mut App,
+    theme: &Theme,
+    show_side_marker: bool,
+) -> Option<usize> {
     let visible = usize::from(rect.height);
     let total = app.rows(usize::from(rect.width)).len();
     app.fit_scroll(total, visible);
@@ -334,6 +1197,18 @@ fn draw_messages(buf: &mut Buffer, rect: Rect, area: Rect, app: &mut App, theme:
             .checked_div(max_scroll)
             .unwrap_or(0);
     let current = app.cached_rows().get(point).map(|r| r.msg_index);
+    app.current_msg = current;
+    let vis_slice = app.cached_rows().iter().skip(app.scroll).take(visible);
+    let mut min_vis = usize::MAX;
+    let mut max_vis = 0usize;
+    let mut any_vis = false;
+    for r in vis_slice {
+        min_vis = min_vis.min(r.msg_index);
+        max_vis = max_vis.max(r.msg_index);
+        any_vis = true;
+    }
+    app.visible_msgs = any_vis.then_some((min_vis, max_vis));
+
     let time = app.chats.get(app.chat).and_then(|c| {
         let msg = c.day(app.date).get(current?)?;
         Some(msg.at.time())
@@ -344,9 +1219,7 @@ fn draw_messages(buf: &mut Buffer, rect: Rect, area: Rect, app: &mut App, theme:
     app.set_mood(mood);
 
     let muted = Style::default().fg(theme.muted);
-    let Some(chat) = app.chats.get(app.chat) else {
-        return;
-    };
+    let chat = app.chats.get(app.chat)?;
     let msgs = chat.day(app.date);
     if msgs.is_empty() {
         let y = rect.y + rect.height / 2;
@@ -357,8 +1230,14 @@ fn draw_messages(buf: &mut Buffer, rect: Rect, area: Rect, app: &mut App, theme:
             Rect::new(x, y, rect.right() - x, 1),
             Line::from(Span::styled(text, muted)),
         );
-        return;
+        return None;
     }
+
+    let preview_msg = if show_side_marker {
+        app.nearest_visible_media(true)
+    } else {
+        None
+    };
 
     let moments = &chat.stats().moments;
     let day_start = chat.day_start(app.date);
@@ -413,8 +1292,22 @@ fn draw_messages(buf: &mut Buffer, rect: Rect, area: Rect, app: &mut App, theme:
                     Line::from(Span::styled(text.as_str(), style)),
                 );
 
-                // The first line of a moment says how funny it was.
                 let index = day_start + row.msg_index;
+                // A3: subtle arrow marks the media message currently shown in the side preview.
+                if preview_msg == Some(index) && msg.kind == Kind::Media && w + 3 <= room {
+                    let marker_x = if mine {
+                        text_x.saturating_sub(2)
+                    } else {
+                        text_x + w + 2
+                    };
+                    if marker_x >= rect.x && marker_x < rect.right() {
+                        let sym = if mine { "▸" } else { "◂" };
+                        buf[(marker_x, y)]
+                            .set_symbol(sym)
+                            .set_style(Style::default().fg(theme.accent));
+                    }
+                }
+                // The first line of a moment says how funny it was.
                 let moment = moments.binary_search_by_key(&index, |m| m.start);
                 if let Ok(i) = moment
                     && labelled != Some(index)
@@ -441,17 +1334,17 @@ fn draw_messages(buf: &mut Buffer, rect: Rect, area: Rect, app: &mut App, theme:
             }
         }
     }
-
-    // Position in the day, drawn on the frame's right edge.
-    let track = usize::from(area.height - 6);
+    // Position in the day, drawn on the frame's right edge aligned to `body`.
+    let track = usize::from(body.height.max(1));
     let thumb = (visible * track / total.max(1)).clamp(1, track);
     if let Some(offset) = ((track - thumb) * app.scroll).checked_div(max_scroll) {
         for y in offset..offset + thumb {
-            buf[(area.right() - 1, area.y + 3 + y as u16)]
+            buf[(area.right() - 1, body.y + y as u16)]
                 .set_symbol("┃")
                 .set_style(Style::default().fg(theme.accent));
         }
     }
+    preview_msg
 }
 
 /// Time and date of the message being read.
@@ -564,21 +1457,62 @@ fn top_slang<const LINES: usize>(slang: &Slang, width: usize) -> [String; LINES]
     })
 }
 
-/// Funny moments with what was said just before, on request.
-fn draw_funny(buf: &mut Buffer, body: Rect, app: &App, theme: &Theme) {
+/// Shared frame for command result side panels.
+fn draw_side_panel_shell(buf: &mut Buffer, rect: Rect, title: &str, theme: &Theme) -> Rect {
+    let accent = Style::default().fg(theme.accent);
+    let muted = Style::default().fg(theme.muted);
+    draw_box(buf, rect, accent);
+    let inner = Rect::new(
+        rect.x + 2,
+        rect.y + 1,
+        rect.width.saturating_sub(4),
+        rect.height.saturating_sub(2),
+    );
+    if inner.height == 0 || inner.width == 0 {
+        return Rect::default();
+    }
+    render_line(
+        buf,
+        Rect::new(inner.x, inner.y, inner.width, 1),
+        Line::from(Span::styled(
+            truncate_ellipsis(title, usize::from(inner.width)),
+            accent.add_modifier(Modifier::BOLD),
+        )),
+    );
+    if inner.height >= 3 {
+        let hint = truncate_ellipsis(": another command   esc close", usize::from(inner.width));
+        render_line(
+            buf,
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+            Line::from(Span::styled(hint, muted)),
+        );
+        Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 3)
+    } else {
+        Rect::default()
+    }
+}
+
+fn kv_line(label: &str, value: &str, width: usize, muted: Style, ink: Style) -> Line<'static> {
+    let lw = label.width();
+    let max_val = width.saturating_sub(lw + 1);
+    let shown = truncate_ellipsis(value, max_val);
+    let gap = width.saturating_sub(lw + shown.width()).max(1);
+    Line::from(vec![
+        Span::styled(label.to_string(), muted),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(shown, ink),
+    ])
+}
+
+/// Funny moments with what was said just before, in the side panel (two lines per moment).
+fn draw_funny(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
     let (Some(list), Some(chat)) = (&app.funny, app.chats.get(app.chat)) else {
         return;
     };
-    let rect = Rect::new(
-        body.x + (body.width - body.width.min(100)) / 2,
-        body.y,
-        body.width.min(100),
-        body.height,
-    );
-    draw_box(buf, rect, Style::default().fg(theme.accent));
-    let inner = Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
-
-    let accent = Style::default().fg(theme.accent);
+    let content = draw_side_panel_shell(buf, rect, "Funny moments", theme);
+    if content.height < 3 || content.width == 0 {
+        return;
+    }
     let muted = Style::default().fg(theme.muted);
     let scope = if list.this_year {
         app.date.year().to_string()
@@ -591,21 +1525,44 @@ fn draw_funny(buf: &mut Buffer, body: Rect, app: &App, theme: &Theme) {
         FunnySort::Oldest => "oldest first",
     };
     let count = short_number(list.items.len());
-    let heading = Line::from(vec![
-        Span::styled(" Funny moments", accent.add_modifier(Modifier::BOLD)),
-        Span::styled(format!("   {count} in {scope}, {sort}"), muted),
-    ]);
-    render_line(buf, Rect { height: 1, ..inner }, heading);
+    let sub = truncate_ellipsis(
+        &format!("{count} in {scope}, {sort}"),
+        usize::from(content.width),
+    );
+    render_line(
+        buf,
+        Rect::new(content.x, content.y, content.width, 1),
+        Line::from(Span::styled(sub, muted)),
+    );
 
-    let rows = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
-    let visible = usize::from(rows.height);
-    let start = scroll_window(list.selected, list.items.len(), visible);
+    let list_rect = Rect::new(
+        content.x,
+        content.y + 2,
+        content.width,
+        content.height.saturating_sub(2),
+    );
+    let visible_items = usize::from(list_rect.height / 2);
+    if visible_items == 0 {
+        return;
+    }
+    let start = scroll_window(list.selected, list.items.len(), visible_items);
     let messages = chat.messages();
-    let items = list.items.iter().enumerate().skip(start);
-    for (row, (i, moment)) in rows.rows().zip(items) {
+    let w = usize::from(list_rect.width);
+    for (slot, (i, moment)) in list
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_items)
+        .enumerate()
+    {
+        let y = list_rect.y + (slot as u16) * 2;
+        let row1 = Rect::new(list_rect.x, y, list_rect.width, 1);
+        let row2 = Rect::new(list_rect.x, y + 1, list_rect.width, 1);
         let (bg, style) = selection_style(i == list.selected, true, theme);
         if let Some(bg) = bg {
-            fill_bg(buf, row, bg);
+            fill_bg(buf, row1, bg);
+            fill_bg(buf, row2, bg);
         }
         let quiet = if bg.is_some() { style } else { muted };
         let joke = &messages[moment.start.saturating_sub(1)];
@@ -613,13 +1570,13 @@ fn draw_funny(buf: &mut Buffer, body: Rect, app: &App, theme: &Theme) {
         let name = truncate_ellipsis(name.map_or("?", String::as_str), 12);
         let text = crate::app::display_text(joke).replace('\n', " ");
         let when = messages[moment.start].at.format("%d %b %Y, %H:%M");
-        let before = format!(" {:>3}  {:<12}  {when}  ", moment.laughs, moment.label());
-        let room = usize::from(row.width).saturating_sub(before.width() + name.width() + 3);
-        let line = Line::from(vec![
-            Span::styled(before, quiet),
-            Span::styled(format!("{name}: {}", truncate_ellipsis(&text, room)), style),
-        ]);
-        render_line(buf, row, line);
+        let meta = truncate_ellipsis(
+            &format!(" {:>3}  {:<12}  {when}", moment.laughs, moment.label()),
+            w,
+        );
+        let quote = truncate_ellipsis(&format!(" {name}: {text}"), w);
+        render_line(buf, row1, Line::from(Span::styled(meta, quiet)));
+        render_line(buf, row2, Line::from(Span::styled(quote, style)));
     }
 }
 
@@ -658,156 +1615,264 @@ fn draw_stats_panel(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
     }
 }
 
-/// One row of a label, the year's number and the all-time one.
-fn draw_columns(buf: &mut Buffer, inner: Rect, y: u16, cells: [(&str, Style); 3]) {
-    let spans = cells
-        .into_iter()
-        .zip([15, 24, 0])
-        .map(|((text, style), w)| Span::styled(format!("{text:<w$}"), style));
-    let at = Rect::new(inner.x, inner.y + y, inner.width, 1);
-    render_line(buf, at, Line::from_iter(spans));
-}
-
-fn draw_columns_head(buf: &mut Buffer, inner: Rect, year: i32, theme: &Theme) {
-    let accent = Style::default()
-        .fg(theme.accent)
-        .add_modifier(Modifier::BOLD);
-    let year = year.to_string();
-    let cells = [("", accent), (year.as_str(), accent), ("All time", accent)];
-    draw_columns(buf, inner, 0, cells);
-}
-
-/// One of the numbers on its own, for the year being read and for all time.
-fn draw_record(buf: &mut Buffer, body: Rect, record: Record, app: &App, theme: &Theme) {
+/// One of the numbers on its own, year above All time, in the side panel.
+fn draw_record(buf: &mut Buffer, rect: Rect, record: Record, app: &mut App, theme: &Theme) {
     let Some(chat) = app.chats.get(app.chat) else {
         return;
     };
+    let title = match record {
+        Record::Laughs => "Laughs",
+        Record::Slang => "Slang",
+        Record::LongestChat => "Longest chat",
+        Record::LongestStreak => "Longest streak",
+    };
+    let content = draw_side_panel_shell(buf, rect, title, theme);
+    if content.height == 0 || content.width == 0 {
+        return;
+    }
+    let w = usize::from(content.width);
     let year = app.date.year();
     let stats = chat.stats();
     let empty = Totals::default();
     let this_year = stats.years.get(&year).unwrap_or(&empty);
-    let longest = |found: Option<(String, String)>| {
-        let (length, when) = found.unwrap_or_else(|| ("none".into(), String::new()));
-        vec![length, when]
-    };
-    let labels: &[&str] = match record {
-        Record::Laughs => &["Laughs", "Funny", "Decent funny"],
-        Record::Slang => &["Slang", "Most used"],
-        Record::LongestChat => &["Longest chat"],
-        Record::LongestStreak => &["Longest streak"],
-    };
-    let [a, b] = [(this_year, false), (&stats.all, true)].map(|(t, with_year)| match record {
-        Record::Laughs => [t.laughs, t.funny, t.decent].map(short_number).to_vec(),
-        Record::Slang => {
-            let mut lines = vec![short_number(t.slang_total())];
-            lines.extend(top_slang::<4>(&t.slang, 22));
-            lines
-        }
-        Record::LongestChat => longest(t.sitting.map(|s| (s.length(), s.when(with_year)))),
-        Record::LongestStreak => longest(t.streak.map(|s| (s.length(), s.when(with_year)))),
-    });
-    // Without the empty lines at the end.
-    let filled = |lines: &[String]| {
-        lines
-            .iter()
-            .rposition(|l| !l.is_empty())
-            .map_or(0, |i| i + 1)
-    };
-    let rows = filled(&a).max(filled(&b));
-
-    let (w, h) = (
-        DETAILS_W.min(body.width),
-        (rows as u16 + 3).min(body.height),
-    );
-    let rect = Rect::new(
-        body.x + (body.width - w) / 2,
-        body.y + (body.height - h) / 2,
-        w,
-        h,
-    );
-    draw_box(buf, rect, Style::default().fg(theme.line));
-    let inner = Rect::new(rect.x + 2, rect.y + 1, w - 4, h - 2);
     let muted = Style::default().fg(theme.muted);
     let ink = Style::default().fg(theme.ink);
-    draw_columns_head(buf, inner, year, theme);
-    for (i, (a, b)) in a.iter().zip(&b).take(rows).enumerate() {
-        let label = labels.get(i).copied().unwrap_or("");
-        let cells = [(label, muted), (a.as_str(), ink), (b.as_str(), ink)];
-        draw_columns(buf, inner, 1 + i as u16, cells);
+    let head = Style::default()
+        .fg(theme.muted)
+        .add_modifier(Modifier::BOLD);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (idx, (heading, t, with_year)) in [
+        (year.to_string(), this_year, false),
+        ("All time".to_string(), &stats.all, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if idx > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(Span::styled(heading, head)));
+        match record {
+            Record::Laughs => {
+                lines.push(kv_line("Laughs", &short_number(t.laughs), w, muted, ink));
+                lines.push(kv_line("Funny", &short_number(t.funny), w, muted, ink));
+                lines.push(kv_line(
+                    "Decent funny",
+                    &short_number(t.decent),
+                    w,
+                    muted,
+                    ink,
+                ));
+            }
+            Record::Slang => {
+                lines.push(kv_line(
+                    "Slang",
+                    &short_number(t.slang_total()),
+                    w,
+                    muted,
+                    ink,
+                ));
+                let slang_lines = top_slang::<4>(&t.slang, w.saturating_sub(11).max(1));
+                let filled = slang_lines
+                    .iter()
+                    .rposition(|l| !l.is_empty())
+                    .map_or(0, |i| i + 1);
+                for (i, s) in slang_lines.iter().take(filled).enumerate() {
+                    let label = if i == 0 { "Most used" } else { "" };
+                    lines.push(kv_line(label, s, w, muted, ink));
+                }
+            }
+            Record::LongestChat => {
+                let (length, when) = t
+                    .sitting
+                    .map(|s| (s.length(), s.when(with_year)))
+                    .unwrap_or_else(|| ("none".into(), String::new()));
+                lines.push(kv_line("Longest chat", &length, w, muted, ink));
+                if !when.is_empty() {
+                    lines.push(Line::from(Span::styled(truncate_ellipsis(&when, w), muted)));
+                }
+            }
+            Record::LongestStreak => {
+                let (length, when) = t
+                    .streak
+                    .map(|s| (s.length(), s.when(with_year)))
+                    .unwrap_or_else(|| ("none".into(), String::new()));
+                lines.push(kv_line("Longest streak", &length, w, muted, ink));
+                if !when.is_empty() {
+                    lines.push(Line::from(Span::styled(truncate_ellipsis(&when, w), muted)));
+                }
+            }
+        }
+    }
+
+    let visible = usize::from(content.height);
+    app.fit_panel_scroll(lines.len(), visible);
+    for (row, line) in content.rows().zip(lines.into_iter().skip(app.panel_scroll)) {
+        render_line(buf, row, line);
     }
 }
 
-/// All the numbers, who talked, and this date in earlier years, on request.
-fn draw_info(buf: &mut Buffer, body: Rect, app: &App, theme: &Theme) {
+/// All the numbers, who talked, and this date in earlier years, scrollable in the side panel.
+fn draw_info(buf: &mut Buffer, rect: Rect, app: &mut App, theme: &Theme) {
     let Some(chat) = app.chats.get(app.chat) else {
         return;
     };
-    let (w, h) = (DETAILS_W.min(body.width), DETAILS_H.min(body.height));
-    let rect = Rect::new(
-        body.x + (body.width - w) / 2,
-        body.y + (body.height - h) / 2,
-        w,
-        h,
-    );
-    draw_box(buf, rect, Style::default().fg(theme.line));
-    let inner = Rect::new(rect.x + 2, rect.y + 1, w - 4, h - 2);
-
+    let content = draw_side_panel_shell(buf, rect, "Details", theme);
+    if content.height == 0 || content.width == 0 {
+        return;
+    }
+    let w = usize::from(content.width);
     let year = app.date.year();
     let stats = chat.stats();
     let empty = Totals::default();
     let this_year = stats.years.get(&year).unwrap_or(&empty);
-    let columns = [(this_year, false), (&stats.all, true)].map(|(t, with_year)| {
-        let sitting = t.sitting.map(|s| (s.length(), s.when(with_year)));
-        let streak = t.streak.map(|s| (s.length(), s.when(with_year)));
-        let none = || ("none".to_string(), String::new());
-        let total = short_number(t.slang_total());
-        let [top] = top_slang(&t.slang, 20 - total.len());
-        let slang = [total, top].join("  ");
-        let (sitting, streak) = (sitting.unwrap_or_else(none), streak.unwrap_or_else(none));
-        [
-            short_number(t.messages),
-            short_number(t.chars),
-            format!(
+    let muted = Style::default().fg(theme.muted);
+    let ink = Style::default().fg(theme.ink);
+    let accent = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let head = Style::default()
+        .fg(theme.muted)
+        .add_modifier(Modifier::BOLD);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (idx, (heading, t, with_year)) in [
+        (year.to_string(), this_year, false),
+        ("All time".to_string(), &stats.all, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if idx > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(Span::styled(heading, head)));
+        lines.push(kv_line(
+            "Messages",
+            &short_number(t.messages),
+            w,
+            muted,
+            ink,
+        ));
+        lines.push(kv_line("Characters", &short_number(t.chars), w, muted, ink));
+        lines.push(kv_line(
+            "Laughs",
+            &format!(
                 "{}, {} funny",
                 short_number(t.laughs),
                 short_number(t.funny)
             ),
-            slang,
-            sitting.0,
-            sitting.1,
-            streak.0,
-            streak.1,
-        ]
-    });
-    let muted = Style::default().fg(theme.muted);
-    let ink = Style::default().fg(theme.ink);
-    draw_columns_head(buf, inner, year, theme);
-    let labels = [
-        "Messages",
-        "Characters",
-        "Laughs",
-        "Slang",
-        "Longest chat",
-        "",
-        "Longest streak",
-        "",
-    ];
-    for (i, label) in labels.into_iter().enumerate() {
-        let style = if label.is_empty() { muted } else { ink };
-        let [a, b] = &columns;
-        let cells = [(label, muted), (a[i].as_str(), style), (&b[i], style)];
-        draw_columns(buf, inner, 1 + i as u16, cells);
+            w,
+            muted,
+            ink,
+        ));
+        let total = short_number(t.slang_total());
+        let [top] = top_slang(&t.slang, w.saturating_sub(total.len() + 9).max(1));
+        let slang = if top.is_empty() {
+            total
+        } else {
+            format!("{total}  {top}")
+        };
+        lines.push(kv_line("Slang", &slang, w, muted, ink));
+        let (sit_len, sit_when) = t
+            .sitting
+            .map(|s| (s.length(), s.when(with_year)))
+            .unwrap_or_else(|| ("none".into(), String::new()));
+        lines.push(kv_line("Longest chat", &sit_len, w, muted, ink));
+        if !sit_when.is_empty() {
+            lines.push(Line::from(Span::styled(
+                truncate_ellipsis(&sit_when, w),
+                muted,
+            )));
+        }
+        let (str_len, str_when) = t
+            .streak
+            .map(|s| (s.length(), s.when(with_year)))
+            .unwrap_or_else(|| ("none".into(), String::new()));
+        lines.push(kv_line("Longest streak", &str_len, w, muted, ink));
+        if !str_when.is_empty() {
+            lines.push(Line::from(Span::styled(
+                truncate_ellipsis(&str_when, w),
+                muted,
+            )));
+        }
     }
 
-    let half = (inner.width - 4) / 2;
-    let y = inner.y + 9;
-    let left = Rect::new(inner.x, y, half, inner.bottom() - y);
-    let right = Rect::new(inner.right() - half, y, half, inner.bottom() - y);
-    draw_who_talked(buf, left, chat, app.date, theme);
-    draw_on_this_day(buf, right, chat, app.date, theme);
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("who talked", accent)));
+    let shares = chat.shares(app.date);
+    if shares.is_empty() {
+        lines.push(Line::from(Span::styled("—", muted)));
+    } else {
+        let max_count = shares.first().map_or(1, |&(_, c)| c).max(1);
+        let name_w = shares
+            .iter()
+            .take(4)
+            .filter_map(|&(who, _)| chat.people.get(usize::from(who)))
+            .map(|n| n.width())
+            .max()
+            .unwrap_or(4)
+            .clamp(4, 12);
+        let count_w = max_count.to_string().len();
+        let bar_max = w.saturating_sub(name_w + 2 + count_w).min(20);
+        for &(who, count) in shares.iter().take(4) {
+            let raw_name = chat
+                .people
+                .get(usize::from(who))
+                .map_or("?", String::as_str);
+            let name = truncate_ellipsis(raw_name, name_w);
+            let pad = name_w.saturating_sub(name.width());
+            let bar_len = if bar_max == 0 {
+                0
+            } else {
+                ((count * bar_max) / max_count).max(1)
+            };
+            let color = person_color(theme, who);
+            lines.push(Line::from(vec![
+                Span::styled(name, Style::default().fg(color)),
+                Span::raw(" ".repeat(pad + 1)),
+                Span::styled("█".repeat(bar_len), Style::default().fg(color)),
+                Span::styled(format!(" {count}"), muted),
+            ]));
+        }
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("on this day", accent)));
+    let hits = chat.on_this_day(app.date);
+    if hits.is_empty() {
+        lines.push(Line::from(Span::styled("nothing in earlier years", muted)));
+    } else {
+        for msg in hits.iter().take(2) {
+            let year_str = format!("{} ", msg.at.year());
+            let raw_name = chat
+                .people
+                .get(usize::from(msg.who))
+                .map_or("?", String::as_str);
+            let name = truncate_ellipsis(raw_name, 10);
+            let prefix_w = year_str.width() + name.width() + 2;
+            let snippet_raw = msg.text.replace('\n', " ");
+            let snippet = truncate_ellipsis(&snippet_raw, w.saturating_sub(prefix_w));
+            lines.push(Line::from(vec![
+                Span::styled(year_str, muted),
+                Span::styled(name, Style::default().fg(person_color(theme, msg.who))),
+                Span::styled(": ", muted),
+                Span::styled(snippet, ink),
+            ]));
+        }
+    }
+
+    let visible = usize::from(content.height);
+    app.fit_panel_scroll(lines.len(), visible);
+    for (row, line) in content.rows().zip(lines.into_iter().skip(app.panel_scroll)) {
+        render_line(buf, row, line);
+    }
 }
 
-/// Chat, year, month and day. The focused one drops its list over the messages.
+/// T4 two-tier editorial masthead (or compact 1-line bar when `rect.height < 3`).
+/// The focused segment drops its list over the messages.
+/// Returns the open dropdown's rect (if any) so sixels under it are hidden.
 fn draw_topbar(
     buf: &mut Buffer,
     rect: Rect,
@@ -815,12 +1880,12 @@ fn draw_topbar(
     app: &App,
     theme: &Theme,
     song: Option<&SongView>,
-) {
+) -> Option<Rect> {
     let accent = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
-    render_line(buf, rect, Line::from(Span::styled("τ", accent)));
-
+    let muted = Style::default().fg(theme.muted);
+    let ink = Style::default().fg(theme.ink).add_modifier(Modifier::BOLD);
     let chat_name = app.chats.get(app.chat).map_or("no chat", |c| &c.name);
     let date = app.date;
     let segments = [
@@ -832,11 +1897,42 @@ fn draw_topbar(
             format!("{} {}", weekday_short(date.weekday()), date.day()),
         ),
     ];
-    let mut x = rect.x + 2;
+
+    let seg_y = if rect.height >= 3 {
+        // Row 0..3 left: 3-row curved tau logo; right: masthead title + issue number.
+        draw_masthead_logo(buf, rect, theme);
+        let tx = rect.x + MASTHEAD_LOGO_W;
+        let tw = rect.width.saturating_sub(MASTHEAD_LOGO_W);
+        let upper = truncate_ellipsis(&format!("{} ARCHIVE", chat_name.to_uppercase()), 40);
+        render_line(
+            buf,
+            Rect::new(tx, rect.y, tw, 1),
+            Line::from(Span::styled(upper, ink)),
+        );
+        let issue = format!("NO. {:03}  ·  {}", date.ordinal(), date.year());
+        let iw = issue.width() as u16;
+        if tw > iw + 8 {
+            render_line(
+                buf,
+                Rect::new(rect.right() - iw, rect.y, iw, 1),
+                Line::from(Span::styled(issue, muted)),
+            );
+        }
+        rect.y + 2
+    } else {
+        render_line(buf, rect, Line::from(Span::styled("τ", accent)));
+        rect.y
+    };
+
+    let mut dropdown_rect = None;
+    let mut x = if rect.height >= 3 {
+        rect.x + MASTHEAD_LOGO_W
+    } else {
+        rect.x + 2
+    };
     for (i, (column, label)) in segments.into_iter().enumerate() {
         if i > 0 {
-            let muted = Style::default().fg(theme.muted);
-            let at = Rect::new(x, rect.y, 1, 1);
+            let at = Rect::new(x, seg_y, 1, 1);
             render_line(buf, at, Line::from(Span::styled("›", muted)));
             x += 1;
         }
@@ -847,32 +1943,67 @@ fn draw_topbar(
         if i == 0 {
             style = style.add_modifier(Modifier::BOLD);
         }
-        let at = Rect::new(x, rect.y, w, 1);
+        let at = Rect::new(x, seg_y, w, 1);
         if let Some(bg) = bg {
             fill_bg(buf, at, bg);
         }
         render_line(buf, at, Line::from(Span::styled(text, style)));
         if focused {
-            draw_dropdown(buf, x, body, column, app, theme);
+            dropdown_rect = draw_dropdown(buf, x, body, column, app, theme);
         }
         x += w;
     }
 
+    // Masthead metadata (day count · year total) when there's room.
+    if rect.height >= 3
+        && let Some(chat) = app.chats.get(app.chat)
+    {
+        let day_n = chat.day(date).len();
+        let year_n = chat
+            .stats()
+            .years
+            .get(&date.year())
+            .map_or(0, |t| t.messages);
+        let plural = if day_n == 1 { "" } else { "s" };
+        let meta = format!(
+            "   ·   {day_n} message{plural}   ·   {} this year",
+            short_number(year_n)
+        );
+        let mw = meta.width() as u16;
+        let song_reserve = if song.is_some() { 34 } else { 0 };
+        if x + mw + song_reserve < rect.right() {
+            render_line(
+                buf,
+                Rect::new(x, seg_y, mw, 1),
+                Line::from(Span::styled(meta, muted)),
+            );
+            x += mw;
+        }
+    }
+
     if let Some(song) = song {
         let room = rect.right().saturating_sub(x + 2);
-        let right = Rect::new(rect.right() - room, rect.y, room, 1);
+        let right = Rect::new(rect.right() - room, seg_y, room, 1);
         draw_song_line(buf, right, song, theme);
     }
+    dropdown_rect
 }
 
-fn draw_dropdown(buf: &mut Buffer, x: u16, body: Rect, column: Column, app: &App, theme: &Theme) {
+fn draw_dropdown(
+    buf: &mut Buffer,
+    x: u16,
+    body: Rect,
+    column: Column,
+    app: &App,
+    theme: &Theme,
+) -> Option<Rect> {
     let chat = app.chats.get(app.chat);
     let (width, items) = match column {
         Column::Chats => (30, app.chats.len()),
         Column::Years => (18, chat.map_or(0, |c| c.years().len())),
         Column::Months => (24, 12),
         Column::Days => (22, 31),
-        Column::Preview => return,
+        Column::Preview => return None,
     };
     // Borders and the list's own heading take three rows.
     let height = (items as u16).saturating_add(3).min(body.height);
@@ -887,6 +2018,7 @@ fn draw_dropdown(buf: &mut Buffer, x: u16, body: Rect, column: Column, app: &App
         Column::Days => draw_days(buf, inner, app, theme),
         Column::Preview => {}
     }
+    Some(rect)
 }
 
 fn draw_too_small(buf: &mut Buffer, area: Rect, theme: &Theme) {
@@ -941,49 +2073,110 @@ fn draw_footer(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
         );
         return;
     }
-    let keys: &[(&str, &str)] = if app.palette.is_some() {
-        &[
-            ("type", "filter"),
-            ("↑↓", "choose"),
-            ("tab", "fill in"),
-            ("enter", "run"),
-            ("esc", "close"),
-        ]
+    // F1: color-coded mode badge + concise hints + live scroll % on the right.
+    let (mode, badge_bg, keys): (&str, Color, &[(&str, &str)]) = if app.fullscreen_media.is_some() {
+        (" PIC ", theme.accent, &[("esc", "close"), ("q", "quit")])
+    } else if app.palette.is_some() {
+        (
+            " CMD ",
+            theme.accent,
+            &[
+                ("type", "filter"),
+                ("↑↓", "choose"),
+                ("tab", "fill in"),
+                ("enter", "run"),
+                ("esc", "close"),
+            ],
+        )
     } else if let Some(view) = &app.view {
-        view.keys()
+        let label = match view {
+            View::Media { .. } => " MEDIA ",
+            _ => " VIEW ",
+        };
+        let bg = match view {
+            View::Media { .. } => theme.accent,
+            _ => theme.people[5 % theme.people.len()],
+        };
+        (label, bg, view.keys())
     } else if app.funny.is_some() {
-        &[
-            ("↑↓", "choose"),
-            ("enter", "go there"),
-            ("tab", "sort"),
-            ("y", "this year/all"),
-            ("esc", "close"),
-        ]
-    } else if app.record.is_some() && app.focus == Column::Preview {
-        &[("↑↓", "scroll"), (":", "commands"), ("esc", "close")]
+        (
+            " FUNNY ",
+            theme.accent,
+            &[
+                ("↑↓", "choose"),
+                ("enter", "go there"),
+                ("tab", "sort"),
+                ("y", "this year/all"),
+                ("esc", "close"),
+            ],
+        )
+    } else if (app.record.is_some() || app.info) && app.focus == Column::Preview {
+        (
+            " INFO ",
+            theme.accent,
+            &[("↑↓", "scroll"), (":", "commands"), ("esc", "close")],
+        )
     } else if app.focus == Column::Preview {
-        &[
-            ("←→", "move"),
-            ("↑↓", "scroll"),
-            (":", "commands"),
-            ("i", "details"),
-            ("n", "funny"),
-            ("q", "quit"),
-            ("e", "funny list"),
-            ("c", "heat wall"),
-            ("v", "versus"),
-            ("w", "wrapped"),
-            ("r", "receipt"),
-            ("x", "dna"),
-            ("m", "mixtape"),
-            ("z", "dream"),
-            ("b", "background"),
-            ("p", "pet"),
-        ]
+        (
+            " READ ",
+            theme.people[2 % theme.people.len()],
+            &[
+                ("←→", "nav"),
+                ("↵", "open"),
+                ("a", "media"),
+                ("i", "details"),
+                (":", "cmd"),
+                ("q", "quit"),
+            ],
+        )
     } else {
-        &[("←→", "move"), ("↑↓", "choose"), ("esc", "close")]
+        (
+            " NAV ",
+            theme.accent,
+            &[("←→", "move"), ("↑↓", "choose"), ("esc", "close")],
+        )
     };
-    draw_keys(buf, rect, keys, theme);
+
+    let badge_style = Style::default()
+        .fg(theme.on_accent)
+        .bg(badge_bg)
+        .add_modifier(Modifier::BOLD);
+    let badge_w = mode.width() as u16;
+    if rect.width <= badge_w {
+        return;
+    }
+    render_line(
+        buf,
+        Rect::new(rect.x, rect.y, badge_w, 1),
+        Line::from(Span::styled(mode, badge_style)),
+    );
+
+    let mut right_w: u16 = 0;
+    if app.view.is_none()
+        && app.fullscreen_media.is_none()
+        && !app.has_side_panel()
+        && rect.width >= 76
+    {
+        let status = format!(
+            "{} {:02}  ·  {}%",
+            weekday_short(app.date.weekday()).to_uppercase(),
+            app.date.day(),
+            app.scroll_percent()
+        );
+        let sw = status.width() as u16;
+        if rect.width > badge_w + sw + 24 {
+            right_w = sw + 2;
+            render_line(
+                buf,
+                Rect::new(rect.right() - sw, rect.y, sw, 1),
+                Line::from(Span::styled(status, Style::default().fg(theme.muted))),
+            );
+        }
+    }
+
+    let keys_x = rect.x + badge_w + 2;
+    let keys_w = rect.width.saturating_sub(badge_w + 2 + right_w);
+    draw_keys(buf, Rect::new(keys_x, rect.y, keys_w, 1), keys, theme);
 }
 
 fn draw_col_header(buf: &mut Buffer, rect: Rect, label: &str, focused: bool, theme: &Theme) {
@@ -1231,148 +2424,6 @@ fn draw_days(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
     }
 }
 
-fn draw_who_talked(
-    buf: &mut Buffer,
-    rect: Rect,
-    chat: &Chat,
-    date: chrono::NaiveDate,
-    theme: &Theme,
-) {
-    if rect.height < 2 {
-        return;
-    }
-    let header_y = rect.y.saturating_add(1);
-    render_line(
-        buf,
-        Rect::new(rect.x, header_y, rect.width, 1),
-        Line::from(Span::styled(
-            "who talked",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )),
-    );
-
-    let shares = chat.shares(date);
-    if shares.is_empty() {
-        if rect.height > 2 {
-            render_line(
-                buf,
-                Rect::new(rect.x, header_y.saturating_add(1), rect.width, 1),
-                Line::from(Span::styled("—", Style::default().fg(theme.muted))),
-            );
-        }
-        return;
-    }
-
-    let max_count = shares.first().map_or(1, |&(_, c)| c).max(1);
-    let inner_w = usize::from(rect.width);
-    let name_w = shares
-        .iter()
-        .take(4)
-        .filter_map(|&(who, _)| chat.people.get(usize::from(who)))
-        .map(|n| n.width())
-        .max()
-        .unwrap_or(4)
-        .clamp(4, 12);
-    let count_w = max_count.to_string().len();
-    let bar_max = inner_w.saturating_sub(name_w + 1 + 1 + count_w).min(30);
-
-    for (idx, &(who, count)) in shares.iter().take(4).enumerate() {
-        let y = header_y.saturating_add(1 + idx as u16);
-        if y >= rect.bottom() {
-            break;
-        }
-        let raw_name = chat
-            .people
-            .get(usize::from(who))
-            .map_or("?", String::as_str);
-        let name = truncate_ellipsis(raw_name, name_w);
-        let pad = name_w.saturating_sub(name.width());
-        let bar_len = if bar_max == 0 {
-            0
-        } else {
-            ((count * bar_max) / max_count).max(1)
-        };
-        let color = person_color(theme, who);
-        render_line(
-            buf,
-            Rect::new(rect.x, y, rect.width, 1),
-            Line::from(vec![
-                Span::styled(name, Style::default().fg(color)),
-                Span::raw(" ".repeat(pad + 1)),
-                Span::styled("█".repeat(bar_len), Style::default().fg(color)),
-                Span::styled(format!(" {count}"), Style::default().fg(theme.muted)),
-            ]),
-        );
-    }
-}
-
-fn draw_on_this_day(
-    buf: &mut Buffer,
-    rect: Rect,
-    chat: &Chat,
-    date: chrono::NaiveDate,
-    theme: &Theme,
-) {
-    if rect.height < 2 {
-        return;
-    }
-    let header_y = rect.y.saturating_add(1);
-    render_line(
-        buf,
-        Rect::new(rect.x, header_y, rect.width, 1),
-        Line::from(Span::styled(
-            "on this day",
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )),
-    );
-
-    let hits = chat.on_this_day(date);
-    if hits.is_empty() {
-        if rect.height > 2 {
-            render_line(
-                buf,
-                Rect::new(rect.x, header_y.saturating_add(1), rect.width, 1),
-                Line::from(Span::styled(
-                    "nothing in earlier years",
-                    Style::default().fg(theme.muted),
-                )),
-            );
-        }
-        return;
-    }
-
-    let inner_w = usize::from(rect.width);
-    for (idx, msg) in hits.iter().take(2).enumerate() {
-        let y = header_y.saturating_add(1 + idx as u16);
-        if y >= rect.bottom() {
-            break;
-        }
-        let year_str = format!("{} ", msg.at.year());
-        let raw_name = chat
-            .people
-            .get(usize::from(msg.who))
-            .map_or("?", String::as_str);
-        let name = truncate_ellipsis(raw_name, 10);
-        let prefix_w = year_str.width() + name.width() + 2;
-        let snippet_raw = msg.text.replace('\n', " ");
-        let snippet = truncate_ellipsis(&snippet_raw, inner_w.saturating_sub(prefix_w));
-        render_line(
-            buf,
-            Rect::new(rect.x, y, rect.width, 1),
-            Line::from(vec![
-                Span::styled(year_str, Style::default().fg(theme.muted)),
-                Span::styled(name, Style::default().fg(person_color(theme, msg.who))),
-                Span::styled(": ", Style::default().fg(theme.muted)),
-                Span::styled(snippet, Style::default().fg(theme.ink)),
-            ]),
-        );
-    }
-}
-
 fn draw_song_line(buf: &mut Buffer, rect: Rect, song: &SongView<'_>, theme: &Theme) {
     let inner_w = usize::from(rect.width);
     if inner_w == 0 || rect.height == 0 {
@@ -1547,11 +2598,15 @@ mod tests {
         let buf = render(132, 38, &mut app, &theme, None);
         let text = buffer_text(&buf);
 
-        assert!(text.contains("│ τ  Hostel Gang"), "missing title:\n{text}");
+        assert!(
+            text.contains("▗█████▌") && text.contains("HOSTEL GANG ARCHIVE"),
+            "missing T4 masthead logo:\n{text}"
+        );
         assert!(
             text.contains("Hostel Gang › 2022 › Sep › Mon 12"),
             "missing header path:\n{text}"
         );
+        assert!(text.contains(" READ "), "missing F1 mode badge:\n{text}");
         assert!(
             text.contains("who ate my maggi"),
             "missing message:\n{text}"
@@ -1648,22 +2703,38 @@ mod tests {
 
     #[test]
     fn details_open_on_request() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = sample_app();
         let theme = Theme::fallback();
         let closed = buffer_text(&render(120, 38, &mut app, &theme, None));
         assert!(!closed.contains("who talked"));
         app.info = true;
-        let open = buffer_text(&render(120, 38, &mut app, &theme, None));
-        for want in ["who talked", "on this day", "last year memory"] {
+        let open = buffer_text(&render(160, 45, &mut app, &theme, None));
+        for want in ["who talked", "on this day", "last year memory", "All time"] {
             assert!(open.contains(want), "missing {want}:\n{open}");
         }
-        for (w, h) in [(80, 20), (80, 24), (200, 60)] {
-            let open = buffer_text(&render(w, h, &mut app, &theme, None));
-            for want in ["All time", "Characters", "Longest chat", "Longest streak"] {
-                assert!(open.contains(want), "missing {want} at {w}x{h}:\n{open}");
-            }
-            assert!(open.contains("12 Sep, 21:14 to 21:17"), "{open}");
+        // At 80x20, details scroll inside the right side panel.
+        let top_80 = buffer_text(&render(80, 20, &mut app, &theme, None));
+        assert!(top_80.contains("Details"), "{top_80}");
+        assert!(top_80.contains("Messages"), "{top_80}");
+        for _ in 0..20 {
+            app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
+        let scrolled_80 = buffer_text(&render(80, 20, &mut app, &theme, None));
+        assert!(
+            scrolled_80.contains("on this day") && scrolled_80.contains("last year memory"),
+            "details did not scroll at 80x20:\n{scrolled_80}"
+        );
+        // Reset scroll for wider check.
+        app.panel_scroll = 0;
+        let open_200 = buffer_text(&render(200, 60, &mut app, &theme, None));
+        for want in ["All time", "Characters", "Longest chat", "Longest streak"] {
+            assert!(open_200.contains(want), "missing {want}:\n{open_200}");
+        }
+        assert!(open_200.contains("12 Sep, 21:14 to 21:17"), "{open_200}");
+        // `:` swaps the side panel back to the command list.
+        app.key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        assert!(app.palette.is_some() && !app.info);
     }
 
     #[test]
@@ -1716,11 +2787,14 @@ mod tests {
         assert!(!text.contains("bc 1"), "{text}");
         app.record = Some(Record::Slang);
         let text = buffer_text(&render(120, 40, &mut app, &theme, None));
-        assert!(text.contains("Most used      bc 1"), "{text}");
+        assert!(
+            text.contains("Most used") && text.contains("bc 1"),
+            "{text}"
+        );
         app.record = Some(Record::Laughs);
         let text = buffer_text(&render(120, 40, &mut app, &theme, None));
         assert!(
-            text.contains(&format!("Laughs         {:<24}17", 9)),
+            text.contains("Laughs") && text.contains("17") && text.contains("All time"),
             "{text}"
         );
 
@@ -1780,9 +2854,34 @@ mod tests {
         ] {
             let (list, shown) = typed(command);
             assert!(list.contains(&format!("{command} ")), "{list}");
-            let row = format!("{label:<15}{value}");
-            assert!(shown.contains(&row), "missing {row}:\n{shown}");
+            assert!(
+                shown.contains(label) && shown.contains(value),
+                "missing {label}/{value}:\n{shown}"
+            );
             assert!(shown.contains("All time"), "{shown}");
+        }
+        // Command results always dock on the right edge, never centered.
+        for (w, h) in [(80u16, 20u16), (160, 45)] {
+            for cmd in [
+                "laughs",
+                "slang",
+                "longest chat",
+                "longest streak",
+                "details",
+            ] {
+                let mut app2 = sample_app();
+                for code in std::iter::once(KeyCode::Char(':'))
+                    .chain(cmd.chars().map(KeyCode::Char))
+                    .chain(std::iter::once(KeyCode::Enter))
+                {
+                    app2.key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+                let buf = render(w, h, &mut app2, &theme, None);
+                let panel_x = w - 2 - command::PANEL_W;
+                let top_y = if h >= 24 { 5 } else { 3 };
+                assert_eq!(buf[(panel_x, top_y)].symbol(), "╭", "{cmd} at {w}x{h}");
+                assert_eq!(buf[(w - 3, top_y)].symbol(), "╮", "{cmd} at {w}x{h}");
+            }
         }
         let (_, wrong) = typed("go 1999");
         assert!(wrong.contains("no messages then"), "{wrong}");
@@ -1820,7 +2919,15 @@ mod tests {
         app.chats[0].me = Some(0);
         app.info = true;
         let plain = render(120, 40, &mut app, &theme, None);
-        assert!(plain.content().iter().all(|c| c.bg == Color::Reset));
+        // Only the F1 mode badge pill in the footer carries a background under Clear.
+        for y in 0..plain.area.height {
+            for x in 0..plain.area.width {
+                let is_badge = y == plain.area.height - 2 && (2..8).contains(&x);
+                if !is_badge {
+                    assert_eq!(plain[(x, y)].bg, Color::Reset, "bg set at ({x},{y})");
+                }
+            }
+        }
         for kind in [Backdrop::Stars, Backdrop::Doodles, Backdrop::Sky] {
             app.set_backdrop(kind);
             let buf = render(120, 40, &mut app, &theme, None);
@@ -1928,11 +3035,11 @@ mod tests {
         let buf = render(132, 38, &mut app, &theme, None);
 
         // Wide characters must not push the frame around.
-        for y in 3..35 {
+        for y in 5..35 {
             assert_eq!(buf[(0, y)].symbol(), "│");
             assert_eq!(buf[(131, y)].symbol(), "│");
         }
-        let topbar = buffer_row(&buf, 1);
+        let topbar = buffer_row(&buf, 3);
         assert!(topbar.contains("日本語🎉"), "missing chat name: {topbar:?}");
     }
 
@@ -1999,5 +3106,300 @@ mod tests {
         let footer = footer_row(&buf_keys);
         assert!(footer.contains("quit"));
         assert!(footer.contains("details"));
+    }
+
+    #[test]
+    fn media_wall_opens_filters_jumps_and_handles_empty_export() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let theme = Theme::fallback();
+
+        // Chat without media shows the exact Include media guidance.
+        let mut empty_app = sample_app();
+        empty_app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        let empty_text = buffer_text(&render(120, 30, &mut empty_app, &theme, None));
+        assert!(
+            empty_text.contains("this export has no media, export again with Include media"),
+            "{empty_text}"
+        );
+        empty_app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(empty_app.view.is_none());
+
+        // Chat with indexed attachments across two months.
+        let src = media::MediaSource::zip_index_from_entries(
+            std::path::PathBuf::from("/tmp/synth-media.zip"),
+            vec![
+                media::ZipEntryMeta {
+                    entry_name: "IMG-1.jpg".into(),
+                    index: 0,
+                    size: 4096,
+                    stored: true,
+                },
+                media::ZipEntryMeta {
+                    entry_name: "VID-1.mp4".into(),
+                    index: 1,
+                    size: 16384,
+                    stored: true,
+                },
+                media::ZipEntryMeta {
+                    entry_name: "STK-1.webp".into(),
+                    index: 2,
+                    size: 2048,
+                    stored: true,
+                },
+                media::ZipEntryMeta {
+                    entry_name: "PTT-1.opus".into(),
+                    index: 3,
+                    size: 8192,
+                    stored: true,
+                },
+                media::ZipEntryMeta {
+                    entry_name: "Trip.pdf".into(),
+                    index: 4,
+                    size: 32768,
+                    stored: true,
+                },
+            ],
+        );
+        let messages = vec![
+            msg(
+                (2024, 2, 5),
+                (10, 0),
+                0,
+                "Trip.pdf (file attached)",
+                Kind::Media,
+            ),
+            msg(
+                (2024, 2, 6),
+                (11, 0),
+                1,
+                "PTT-1.opus (file attached)",
+                Kind::Media,
+            ),
+            msg(
+                (2024, 3, 10),
+                (12, 0),
+                0,
+                "IMG-1.jpg (file attached)\ncap",
+                Kind::Media,
+            ),
+            msg(
+                (2024, 3, 10),
+                (12, 1),
+                1,
+                "VID-1.mp4 (file attached)",
+                Kind::Media,
+            ),
+            msg(
+                (2024, 3, 10),
+                (12, 2),
+                0,
+                "STK-1.webp (file attached)",
+                Kind::Media,
+            ),
+            msg((2024, 3, 10), (12, 3), 1, "sticker omitted", Kind::Media),
+        ];
+        let chat = Chat::with_media(
+            "MediaChat".into(),
+            Parsed {
+                people: vec!["Asha".into(), "You".into()],
+                messages,
+                order: DateOrder::Dmy,
+                order_guessed: false,
+            },
+            src,
+        );
+        let mut app = App::new(vec![chat]);
+
+        // Open via `:media` command.
+        for code in std::iter::once(KeyCode::Char(':'))
+            .chain("media".chars().map(KeyCode::Char))
+            .chain(std::iter::once(KeyCode::Enter))
+        {
+            app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        assert!(matches!(app.view, Some(View::Media { .. })));
+
+        for (w, h) in [(80, 20), (160, 45)] {
+            let text = buffer_text(&render(w, h, &mut app, &theme, None));
+            assert!(text.contains("All 6"), "missing All 6 at {w}x{h}:\n{text}");
+            assert!(text.contains("Photos 1"), "{text}");
+            assert!(text.contains("Videos 1"), "{text}");
+            assert!(text.contains("Stickers 2"), "{text}");
+            assert!(text.contains("Voice 1"), "{text}");
+            assert!(text.contains("Files 1"), "{text}");
+            assert!(text.contains("Mar 2024"), "{text}");
+        }
+
+        // `t` cycles filter to Photos.
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.view,
+            Some(View::Media {
+                filter: MediaFilter::Photos,
+                ..
+            })
+        ));
+        // Cycle back to All, jump month with PgDn to Feb 2024, then `g` to exact message.
+        for _ in 0..5 {
+            app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        }
+        app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert!(app.view.is_none());
+        assert_eq!(app.date, d(2024, 2, 6));
+    }
+
+    #[test]
+    fn overlay_hides_chat_images_and_keeps_bars() {
+        let theme = Theme::fallback();
+        let src = media::MediaSource::zip_index_from_entries(
+            std::path::PathBuf::from("/tmp/does-not-exist-overlay.zip"),
+            vec![media::ZipEntryMeta {
+                entry_name: "IMG-1.png".into(),
+                index: 0,
+                size: 100,
+                stored: true,
+            }],
+        );
+        let messages = vec![msg(
+            (2024, 3, 10),
+            (12, 0),
+            0,
+            "IMG-1.png (file attached)\nhello caption",
+            Kind::Media,
+        )];
+        let chat = Chat::with_media(
+            "ImgChat".into(),
+            Parsed {
+                people: vec!["Asha".into()],
+                messages,
+                order: DateOrder::Dmy,
+                order_guessed: false,
+            },
+            src,
+        );
+        let mut app = App::new(vec![chat]);
+        app.images_enabled = true;
+        let mut engine =
+            MediaEngine::with_picker(Some(ratatui_image::picker::Picker::halfblocks()));
+
+        // Insert a cached halfblock image for message 0 so it would draw if uncovered.
+        let img = image::DynamicImage::new_rgba8(40, 40);
+        let proto = ratatui_image::sliced::SlicedProtocol::new_with_resize(
+            &ratatui_image::picker::Picker::halfblocks(),
+            img,
+            ratatui::layout::Size::new(10, 5),
+            ratatui_image::Resize::Fit(None),
+        )
+        .unwrap();
+        let key = CacheKey {
+            chat: 0,
+            msg_index: 0,
+            max_w: 40,
+            max_h: 12,
+            fullscreen: false,
+        };
+        engine.insert_cached_for_test(
+            key,
+            CachedImage::Sliced {
+                proto,
+                size: ratatui::layout::Size::new(10, 5),
+                nat_w: 40,
+                nat_h: 40,
+            },
+            1024,
+        );
+
+        // Render with dropdown covering top-left of message area at 80x20.
+        app.focus = Column::Chats;
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_with_media(f, &mut app, &theme, None, Some(&mut engine)))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("chats"));
+        // Halfblocks draw "▀"/"▄"; none should bleed inside the dropdown box (x=2..32).
+        let buf = terminal.backend().buffer();
+        for y in 4..10u16 {
+            for x in 3..31u16 {
+                let sym = buf[(x, y)].symbol();
+                assert!(
+                    sym != "▀" && sym != "▄",
+                    "image bled under dropdown at ({x},{y}): {sym:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn side_media_preview_shows_on_wide_window_and_yields_to_command_panel() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let theme = Theme::fallback();
+        let src = media::MediaSource::zip_index_from_entries(
+            std::path::PathBuf::from("/tmp/does-not-exist-a3.zip"),
+            vec![media::ZipEntryMeta {
+                entry_name: "IMG-1.jpg".into(),
+                index: 0,
+                size: 4096,
+                stored: true,
+            }],
+        );
+        let messages = vec![msg(
+            (2024, 3, 10),
+            (21, 5),
+            0,
+            "IMG-1.jpg (file attached)\nthe view from the top",
+            Kind::Media,
+        )];
+        let chat = Chat::with_media(
+            "Asha".into(),
+            Parsed {
+                people: vec!["Asha".into()],
+                messages,
+                order: DateOrder::Dmy,
+                order_guessed: false,
+            },
+            src,
+        );
+        let mut app = App::new(vec![chat]);
+        app.images_enabled = true;
+        let mut engine =
+            MediaEngine::with_picker(Some(ratatui_image::picker::Picker::halfblocks()));
+        let backend = TestBackend::new(160, 45);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_with_media(f, &mut app, &theme, None, Some(&mut engine)))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        // Chat stays compact text-only with marker, side panel shows Preview.
+        assert!(text.contains("▣ Photo, the view from the top"), "{text}");
+        assert!(text.contains("Preview"), "{text}");
+        assert!(text.contains("follows the message"), "{text}");
+        assert!(
+            text.contains("▗█████▌") && text.contains("ASHA ARCHIVE"),
+            "{text}"
+        );
+        assert!(text.contains(" READ "), "{text}");
+
+        // Opening command panel replaces A3 preview cleanly.
+        app.key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        terminal
+            .draw(|f| draw_with_media(f, &mut app, &theme, None, Some(&mut engine)))
+            .unwrap();
+        let cmd_text = buffer_text(terminal.backend().buffer());
+        assert!(cmd_text.contains(" CMD "), "{cmd_text}");
+        assert!(!cmd_text.contains("follows the message"), "{cmd_text}");
+
+        // Text-only / omitted-media chat hides the side preview box completely.
+        let mut plain_app = sample_app();
+        plain_app.images_enabled = true;
+        terminal
+            .draw(|f| draw_with_media(f, &mut plain_app, &theme, None, Some(&mut engine)))
+            .unwrap();
+        let plain_text = buffer_text(terminal.backend().buffer());
+        assert!(!plain_text.contains("no photo on screen"), "{plain_text}");
+        assert!(!plain_text.contains("follows the message"), "{plain_text}");
+        assert!(!plain_text.contains("Preview"), "{plain_text}");
     }
 }

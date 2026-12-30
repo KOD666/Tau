@@ -8,6 +8,7 @@ use crate::backdrop::Backdrop;
 use crate::command::{self, Palette};
 use crate::dream::{self, Dream};
 use crate::fun::Moment;
+use crate::media::{self, MediaFilter, MediaKind, MediaSource};
 use crate::model::Chat;
 use crate::parse::{Kind, Message};
 use crate::pet::{self, Mood};
@@ -42,6 +43,13 @@ pub enum Action {
     Open,
     /// Change who is the receiver and who is the sender.
     Sides,
+    /// Open a video (windowed) or voice/audio (no video) in mpv.
+    PlayMedia {
+        msg_index: usize,
+        audio_only: bool,
+    },
+    /// Stop active media audio playback (Esc).
+    StopMediaAudio,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +100,7 @@ struct WrapCacheKey {
     chat: usize,
     date: NaiveDate,
     width: usize,
+    images_enabled: bool,
 }
 
 struct WrapCache {
@@ -110,6 +119,8 @@ pub struct App {
     pub info: bool,
     pub(crate) record: Option<Record>,
     pub(crate) funny: Option<FunnyList>,
+    pub(crate) panel_scroll: usize,
+    panel_max_scroll: usize,
     /// A full screen over the chat, and how long it has been showing, in seconds.
     pub(crate) view: Option<View>,
     pub(crate) view_age: f32,
@@ -124,6 +135,16 @@ pub struct App {
     pub(crate) dream: Option<Dream>,
     /// Whether a song is playing.
     pub playing: bool,
+    /// Whether the terminal supports an image protocol (sixel/kitty/iterm2).
+    pub images_enabled: bool,
+    /// Full-window picture/sticker/gif currently open (`chat.messages()` index).
+    pub fullscreen_media: Option<usize>,
+    /// Synced from `MediaPlayer::is_playing_audio()` so Esc stops audio first.
+    pub media_audio_playing: bool,
+    /// Local message index currently shown by the clock (set during draw).
+    pub(crate) current_msg: Option<usize>,
+    /// Visible local message indices on screen `(min, max)` (set during draw).
+    pub(crate) visible_msgs: Option<(usize, usize)>,
     /// Seconds since the last key.
     idle: u32,
     /// Whether the pet is out, what it makes of the message being read, and for how long.
@@ -265,7 +286,17 @@ pub(crate) fn display_text(msg: &Message) -> String {
     out
 }
 
+#[cfg(test)]
 fn build_rows(msgs: &[Message], width: usize) -> Vec<Row> {
+    build_rows_with_media(msgs, &MediaSource::None, false, width)
+}
+
+fn build_rows_with_media(
+    msgs: &[Message],
+    media: &MediaSource,
+    _images_enabled: bool,
+    width: usize,
+) -> Vec<Row> {
     let bubble_w = (width * 7 / 10).clamp(1, MAX_BUBBLE_W);
     let mut rows = Vec::new();
     for (msg_index, msg) in msgs.iter().enumerate() {
@@ -283,6 +314,59 @@ fn build_rows(msgs: &[Message], width: usize) -> Vec<Row> {
                 msg_index,
                 kind: RowKind::Name,
             });
+        }
+        if msg.kind == Kind::Media
+            && let Some(mref) = media::parse_ref(msg)
+        {
+            let resolved = mref.name.and_then(|n| media.resolve(n));
+            if mref.kind.is_visual()
+                && let Some(entry) = resolved
+            {
+                let size = entry.size();
+                let mut head = match mref.kind {
+                    MediaKind::Photo => match mref.caption {
+                        Some(cap) => format!("▣ Photo, {cap}"),
+                        None => "▣ Photo".to_string(),
+                    },
+                    MediaKind::Video => format!("▣ Video   {}", media::format_size(size)),
+                    MediaKind::Sticker => "▣ Sticker".to_string(),
+                    MediaKind::Gif => "▣ GIF".to_string(),
+                    _ => media::present_label(&mref, Some(size)),
+                };
+                if !matches!(mref.kind, MediaKind::Photo)
+                    && let Some(cap) = mref.caption
+                {
+                    head.push('\n');
+                    head.push_str(cap);
+                }
+                let lines = wrap_text(&head, bubble_w);
+                let block_w = lines.iter().map(|l| l.width()).max().unwrap_or(0);
+                rows.extend(lines.into_iter().map(|text| Row {
+                    msg_index,
+                    kind: RowKind::Text { text, block_w },
+                }));
+                continue;
+            }
+
+            let head = match resolved {
+                Some(entry) => media::present_label(&mref, Some(entry.size())),
+                None if mref.name.is_some() && media.is_empty() => {
+                    format!("▣ {}", mref.name.unwrap_or("Media"))
+                }
+                None => media::missing_label(&mref),
+            };
+            let mut full_text = head;
+            if let Some(caption) = mref.caption {
+                full_text.push('\n');
+                full_text.push_str(caption);
+            }
+            let lines = wrap_text(&full_text, bubble_w);
+            let block_w = lines.iter().map(|l| l.width()).max().unwrap_or(0);
+            rows.extend(lines.into_iter().map(|text| Row {
+                msg_index,
+                kind: RowKind::Text { text, block_w },
+            }));
+            continue;
         }
         let lines = wrap_text(&display_text(msg), bubble_w);
         let block_w = lines.iter().map(|l| l.width()).max().unwrap_or(0);
@@ -310,6 +394,8 @@ impl App {
             info: false,
             record: None,
             funny: None,
+            panel_scroll: 0,
+            panel_max_scroll: 0,
             view: None,
             view_age: 0.0,
             palette: None,
@@ -318,6 +404,11 @@ impl App {
             beat: 0,
             dream: None,
             playing: false,
+            images_enabled: false,
+            fullscreen_media: None,
+            media_audio_playing: false,
+            current_msg: None,
+            visible_msgs: None,
             idle: 0,
             pet: true,
             mood: None,
@@ -350,11 +441,24 @@ impl App {
             // The key that wakes it does nothing else.
             return Action::None;
         }
+        if self.fullscreen_media.is_some() {
+            return match k.code {
+                KeyCode::Esc => {
+                    self.fullscreen_media = None;
+                    Action::None
+                }
+                KeyCode::Char('q') => Action::Quit,
+                _ => Action::None,
+            };
+        }
         if self.palette.is_some() {
             return self.palette_key(k);
         }
         let ctrl_p = k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('p');
         if ctrl_p || k.code == KeyCode::Char(':') {
+            self.info = false;
+            self.record = None;
+            self.funny = None;
             self.palette = Some(Palette::default());
             return Action::None;
         }
@@ -378,16 +482,25 @@ impl App {
                 self.record = None;
                 Action::None
             }
+            KeyCode::Esc if self.media_audio_playing => Action::StopMediaAudio,
             KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
             KeyCode::Enter => {
+                if self.focus == Column::Preview
+                    && let Some(action) = self.open_nearest_media()
+                {
+                    return action;
+                }
                 self.focus = Column::Preview;
                 Action::None
             }
+            KeyCode::Char('a') => self.run("media"),
             KeyCode::Char('o') => Action::Open,
             KeyCode::Char('s') => Action::Sides,
             KeyCode::Char('i') => {
                 self.info = !self.info;
                 self.record = None;
+                self.funny = None;
+                self.panel_scroll = 0;
                 Action::None
             }
             KeyCode::Char('n') => {
@@ -437,19 +550,41 @@ impl App {
                 Action::None
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.move_vertical(-1);
+                if self.scrolling_side_panel() {
+                    self.panel_scroll = self.panel_scroll.saturating_sub(1);
+                } else {
+                    self.move_vertical(-1);
+                }
                 Action::None
             }
             KeyCode::Down | KeyCode::Char('d') => {
-                self.move_vertical(1);
+                if self.scrolling_side_panel() {
+                    self.panel_scroll = self
+                        .panel_scroll
+                        .saturating_add(1)
+                        .min(self.panel_max_scroll);
+                } else {
+                    self.move_vertical(1);
+                }
                 Action::None
             }
             KeyCode::PageUp => {
-                self.scroll_by(-(self.page_step() as isize));
+                if self.scrolling_side_panel() {
+                    self.panel_scroll = self.panel_scroll.saturating_sub(DEFAULT_PAGE_STEP);
+                } else {
+                    self.scroll_by(-(self.page_step() as isize));
+                }
                 Action::None
             }
             KeyCode::PageDown => {
-                self.scroll_by(self.page_step() as isize);
+                if self.scrolling_side_panel() {
+                    self.panel_scroll = self
+                        .panel_scroll
+                        .saturating_add(DEFAULT_PAGE_STEP)
+                        .min(self.panel_max_scroll);
+                } else {
+                    self.scroll_by(self.page_step() as isize);
+                }
                 Action::None
             }
             KeyCode::Char('g') => self.run("busiest"),
@@ -518,6 +653,11 @@ impl App {
             return Action::None;
         };
         match name {
+            "media" => self.show(View::Media {
+                filter: MediaFilter::All,
+                selected: 0,
+                cols: 4,
+            }),
             "heat" => self.show(View::Heat { cursor: self.date }),
             "versus" => match View::versus(chat) {
                 Some(view) => self.show(view),
@@ -584,6 +724,7 @@ impl App {
             "details" => {
                 self.close_all();
                 self.info = true;
+                self.panel_scroll = 0;
             }
             "laughs" => self.show_record(Record::Laughs),
             "slang" => self.show_record(Record::Slang),
@@ -611,11 +752,38 @@ impl App {
         };
     }
 
+    pub fn has_side_panel(&self) -> bool {
+        self.palette.is_some() || self.info || self.record.is_some() || self.funny.is_some()
+    }
+
+    pub fn visual_state_key(&self) -> (bool, bool, bool, usize, NaiveDate) {
+        (
+            self.dream.is_some(),
+            self.fullscreen_media.is_some(),
+            self.view.is_some(),
+            self.chat,
+            self.date,
+        )
+    }
+
+    fn scrolling_side_panel(&self) -> bool {
+        self.focus == Column::Preview && (self.info || self.record.is_some())
+    }
+
+    pub(crate) fn fit_panel_scroll(&mut self, total: usize, visible: usize) {
+        let max = total.saturating_sub(visible);
+        self.panel_max_scroll = max;
+        self.panel_scroll = self.panel_scroll.min(max);
+    }
+
     fn close_all(&mut self) {
         self.dream = None;
+        self.fullscreen_media = None;
         self.info = false;
         self.record = None;
         self.funny = None;
+        self.panel_scroll = 0;
+        self.panel_max_scroll = 0;
         self.view = None;
         self.focus = Column::Preview;
     }
@@ -623,6 +791,7 @@ impl App {
     fn show_record(&mut self, record: Record) {
         self.close_all();
         self.record = Some(record);
+        self.panel_scroll = 0;
     }
 
     fn show(&mut self, view: View) {
@@ -643,6 +812,7 @@ impl App {
         };
         match code {
             KeyCode::Char(c) if c == view.letter() => self.view = None,
+            KeyCode::Char('a') => return self.run("media"),
             KeyCode::Char('c') => return self.run("heat"),
             KeyCode::Char('v') => return self.run("versus"),
             KeyCode::Char('w') => return self.run("wrapped"),
@@ -659,9 +829,112 @@ impl App {
                 Outcome::Read(day) => self.read(day),
                 Outcome::Year(delta) => self.move_year(delta),
                 Outcome::ToggleSong => return Action::ToggleSong,
+                Outcome::OpenMedia(msg_index) => return self.open_media_at(msg_index),
+                Outcome::JumpMsg(msg_index) => {
+                    self.close_all();
+                    self.jump_to(msg_index);
+                }
             },
         }
         Action::None
+    }
+
+    fn open_media_at(&mut self, msg_index: usize) -> Action {
+        let Some(chat) = self.chats.get(self.chat) else {
+            return Action::None;
+        };
+        let Some(msg) = chat.messages().get(msg_index) else {
+            return Action::None;
+        };
+        let Some(mref) = media::parse_ref(msg) else {
+            return Action::None;
+        };
+        let Some(name) = mref.name else {
+            self.notice = Some("not in this export".into());
+            return Action::None;
+        };
+        if chat.media.resolve(name).is_none() {
+            self.notice = Some("not in this export".into());
+            return Action::None;
+        }
+        match mref.kind {
+            MediaKind::Photo | MediaKind::Sticker | MediaKind::Gif => {
+                if self.images_enabled {
+                    self.fullscreen_media = Some(msg_index);
+                } else {
+                    self.notice = Some("terminal cannot display images".into());
+                }
+                Action::None
+            }
+            MediaKind::Video => Action::PlayMedia {
+                msg_index,
+                audio_only: false,
+            },
+            MediaKind::Voice => Action::PlayMedia {
+                msg_index,
+                audio_only: true,
+            },
+            MediaKind::File | MediaKind::Omitted => {
+                self.notice = Some("cannot open this file type".into());
+                Action::None
+            }
+        }
+    }
+
+    pub(crate) fn scroll_percent(&self) -> u16 {
+        let Some(max) = self.max_scroll else {
+            return 100;
+        };
+        if max == 0 {
+            return 100;
+        }
+        ((self.scroll.min(max) * 100) / max) as u16
+    }
+
+    pub(crate) fn nearest_visible_media(&self, visual_only: bool) -> Option<usize> {
+        let chat = self.chats.get(self.chat)?;
+        let (min_vis, max_vis) = self.visible_msgs?;
+        let target = self.current_msg.unwrap_or(min_vis);
+        let msgs = chat.day(self.date);
+        let day_start = chat.day_start(self.date);
+        let mut best: Option<(usize, usize)> = None;
+        let end = max_vis.min(msgs.len().saturating_sub(1));
+        for (local, msg) in msgs.iter().enumerate().take(end + 1).skip(min_vis) {
+            let Some(mref) = media::parse_ref(msg) else {
+                continue;
+            };
+            let Some(name) = mref.name else {
+                continue;
+            };
+            let ok = if visual_only {
+                mref.kind.is_visual()
+            } else {
+                matches!(
+                    mref.kind,
+                    MediaKind::Photo
+                        | MediaKind::Sticker
+                        | MediaKind::Gif
+                        | MediaKind::Video
+                        | MediaKind::Voice
+                )
+            };
+            if !ok {
+                continue;
+            }
+            if chat.media.resolve(name).is_none() {
+                continue;
+            }
+            let dist = local.abs_diff(target);
+            if best.is_none_or(|(best_d, _)| dist < best_d) {
+                best = Some((dist, day_start + local));
+            }
+        }
+        best.map(|(_, abs_idx)| abs_idx)
+    }
+
+    fn open_nearest_media(&mut self) -> Option<Action> {
+        let abs_idx = self.nearest_visible_media(false)?;
+        Some(self.open_media_at(abs_idx))
     }
 
     fn open_funny(&mut self) {
@@ -875,6 +1148,7 @@ impl App {
 
     fn sleep(&mut self) {
         self.palette = None;
+        self.fullscreen_media = None;
         self.dream = self.chats.get(self.chat).map(Dream::new);
     }
 
@@ -1036,12 +1310,20 @@ impl App {
             chat: self.chat,
             date: self.date,
             width,
+            images_enabled: self.images_enabled,
         };
         if self.wrap_cache.as_ref().is_none_or(|c| c.key != key) {
             let rows = self
                 .chats
                 .get(self.chat)
-                .map(|chat| build_rows(chat.day(self.date), width))
+                .map(|chat| {
+                    build_rows_with_media(
+                        chat.day(self.date),
+                        &chat.media,
+                        self.images_enabled,
+                        width,
+                    )
+                })
                 .unwrap_or_default();
             self.wrap_cache = Some(WrapCache { key, rows });
         }

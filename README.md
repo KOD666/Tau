@@ -36,7 +36,9 @@ Or build without installing:
 ### Optional dependencies
 
 - **`pdftotext`** (part of [poppler](https://poppler.freedesktop.org/)) — needed only to open chats saved as PDF.
-- **`mpv`** (Unix only) — needed if you pass `--songs DIR` to play a song for each year. Without it, `tau` still runs and displays `songs need a working mpv`.
+- **`mpv`** (Unix only) — needed for `--songs DIR` and to play videos or voice messages from the chat or media wall (`Enter`). Without it, `tau` still runs and notes that playback needs `mpv`.
+- **`ffmpeg`** (optional) — used to pull a poster frame from stored video entries and folder videos (piped, no temp files). Without it, videos show a `▶ Video` card.
+- **Image-capable terminal** (e.g. `foot` with sixel, kitty, iTerm2) — shows photos, video posters and stickers inline and in the media wall. Otherwise (or when piped), `tau` shows text placeholders.
 - **Truecolor terminal** (`COLORTERM=truecolor` or `24bit`) — enables live Caelestia dynamic theming. Otherwise `tau` uses standard 16-color terminal colors.
 
 ### Uninstall
@@ -47,16 +49,18 @@ cargo uninstall tau
 
 ## Exporting from WhatsApp
 
-Export **without media** (`tau` only reads the chat text, even inside `.zip` archives).
+Export **Include media** to see photos, video posters, stickers, voice messages and files — or **Without media** for text only. `tau` indexes attachments straight from the `.zip` without unpacking or reading media bytes at load, so multi-GB zips open fast.
 
-- **Android:** Open the chat → menu (`⋮`) → **More** → **Export chat** → **Without media**. Save the `.zip` or `.txt` file.
-- **iPhone:** Open the chat → tap the contact or group name at the top → **Export Chat** → **Without Media**. Save the `.zip` file (or extract `_chat.txt`).
+- **Android:** Open the chat → menu (`⋮`) → **More** → **Export chat** → **Include media** (or **Without media**). Save the `.zip` file.
+- **iPhone:** Open the chat → tap the contact or group name at the top → **Export Chat** → **Include Media** (or **Without Media**). Save the `.zip` file.
+
+> Note: WhatsApp may include only the latest messages when you choose **Include media**. Stickers may also be omitted from exports.
 
 ## Usage
 
 Run `tau` on its own and it walks you through:
 
-1. **Drop your chat** onto the window, click the box (or press `Ctrl-o`) to pick it in your file explorer, or type its path and press `Enter`. `Tab` opens the demo instead.
+1. **Drop your chat** onto the window, click the box (or press `Ctrl-o`) to pick it in your file explorer, type its path and press `Enter`, or press `Tab` to reopen a recently opened chat (`↑↓` chooses). With no recent chats, `Tab` opens the demo (`Ctrl-d` otherwise).
 2. **Set the sides.** The receiver's messages stay on the left, the sender's on the right. `↑↓` swaps them (or picks the sender in a group), `←→` moves between the two names, and typing renames.
 3. **Read.** The card shows the date and time of the message you're on, and rolls to the new time as you scroll.
 
@@ -106,12 +110,13 @@ Files given on the command line are loaded before the terminal enters the altern
 | `←` / `→` or `f` / `j` | Move between chat, year, month, day and messages |
 | `↑` / `↓` or `k` / `d` | Choose from the open list, or scroll the messages |
 | `PgUp` / `PgDn` | Scroll by a page |
-| `Enter` / `Esc` | Close the open list |
+| `Enter` / `Esc` | Close the open list; while reading, `Enter` opens the nearest media on screen (picture full window, video/voice in `mpv`), and `Esc` closes the picture or stops media audio |
+| `a` | Media wall: photos, videos, stickers, voice and files grouped by month (`←→↑↓` choose, `PgUp`/`PgDn` month, `t` filter, `Enter` open, `g` go to message, `Esc` close) |
 | `o` | Open another chat (or just drop it on the window) |
 | `s` | Set the receiver and the sender |
-| `i` | Show all the numbers, who talked, and this day in earlier years |
+| `i` | Show all the numbers, who talked, and this day in earlier years in the side panel (`↑↓` scroll) |
 | `Ctrl-o` | Browse for a file, on the first screen |
-| `:` or `Ctrl-p` | Command list at the side: type to filter, `Enter` runs, `Tab` fills in |
+| `:` or `Ctrl-p` | Command list at the side: type to filter, `Enter` runs, `Tab` fills in (includes `media`) |
 | `c` | Heat wall: every day of every year, `Enter` reads the day |
 | `v` | Versus: two people compared in seven rounds, `y` for this year only |
 | `w` | Wrapped: the year as cards, `←→` cards, `↑↓` years |
@@ -139,7 +144,7 @@ After three minutes without a key, the words you two use most start falling down
 
 The panel under the clock shows messages and characters for the whole chat and for the year you're in. Short windows show fewer of them and narrow ones none.
 
-The rest opens from the command list (`:`), with the year you're in beside all time: `laughs`, `slang`, `longest chat` and `longest streak`. `Esc` closes it. `i` shows all the numbers at once.
+The rest opens from the command list (`:`) in the side panel, with the year you're in above all time: `laughs`, `slang`, `longest chat` and `longest streak`. `i` shows all the numbers at once (scrollable). `:` swaps back to the command list; `Esc` closes.
 
 - **Characters** are those typed in messages. Attachments count as messages but add no characters.
 - **Longest chat** is the longest stretch without a silence of more than 30 minutes. It belongs to the year it started in.
@@ -154,15 +159,19 @@ Scrolling past the end of a day carries on into the next day with messages. The 
 
 ## What tau never does
 
-- Never writes to your export files, home directory, or disk
+- Never writes to your export files or uploads anything
+- Stores only the paths and names of recently opened exports in `$XDG_STATE_HOME/tau/recent.json` (max 10) so `Tab` can reopen them; never stores chat contents or media
 - Never makes network requests or contacts any server
 - Never creates temporary files or sockets on disk
 - Never logs chat contents anywhere
-- Never unpacks media entries from `.zip` archives
+- Never unpacks media entries to disk — media is read from the export only to show it, never written out
+- Media limits: 64 MiB per image entry (counted on bytes actually read), decoder dimension/allocation limits, and a 128 MiB in-memory LRU cache
 
 ## Known limits
 
-- **WhatsApp trims long exports:** WhatsApp limits how many messages are included in an export, so very old history may be omitted.
+- **WhatsApp trims long exports:** WhatsApp limits how many messages are included in an export, so very old history may be omitted. When exporting with media, WhatsApp may include only the latest messages.
+- **Media playback & posters:** Videos and voice messages need `mpv` (Unix only); video poster frames need `ffmpeg` and stored (uncompressed) zip entries or folder files.
+- **Folder attachments:** For `.txt`/`.md` exports, `tau` only looks up attachments by base name in the same folder and never follows paths from chat text.
 - **System notices containing `: `:** WhatsApp system notices containing `: ` can look like a regular `Sender: message` line and may be parsed as a message.
 - **Song playback (`mpv`):** `--songs` requires a working `mpv` binary on Unix (elsewhere the song line reports `songs aren't supported yet`).
 - **Display-only terminal colors:** Live Caelestia theming requires a truecolor terminal (`COLORTERM=truecolor` or `24bit`); otherwise `tau` falls back to 16-color terminal colors.

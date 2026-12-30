@@ -18,6 +18,7 @@ use ratatui::crossterm::execute;
 
 use scrollback::app::{Action, App};
 use scrollback::backdrop::Backdrop;
+use scrollback::media::{self, MediaEngine, MediaPlayer, MediaSource};
 use scrollback::model::Chat;
 use scrollback::onboard::{self, OpenAction, OpenScreen, SidesAction, SidesScreen};
 use scrollback::parse::{DateOrder, Parsed};
@@ -28,6 +29,7 @@ use scrollback::stats;
 use scrollback::theme::{Theme, ThemeSource};
 
 const PLAYING_POLL: Duration = Duration::from_millis(250);
+const MEDIA_POLL: Duration = Duration::from_millis(40);
 const PICKER_POLL: Duration = Duration::from_millis(100);
 const IDLE_POLL: Duration = Duration::from_secs(1);
 const THEME_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -62,13 +64,16 @@ KEYS:
     ←/→ or f/j          Move between chat, year, month, day and messages
     ↑/↓ or k/d          Choose from the open list, or scroll the messages
     PgUp / PgDn         Scroll by page
-    Enter / Esc         Close the open list
+    Enter / Esc         Close the open list; while reading, Enter opens the
+                        nearest photo/sticker/video/voice on screen and Esc
+                        closes the picture or stops media audio
+    a                   Media wall: photos, videos, stickers, voice, files
     o                   Open another chat (or just drop it on the window)
     s                   Set the receiver (left) and the sender (right)
     i                   All the numbers, who talked, and this day in earlier years
     g                   Jump to the busiest day of the current year
-    : or Ctrl-p         Command list: type to filter, Enter runs. Has laughs,
-                        slang, longest chat and longest streak
+    : or Ctrl-p         Command list: type to filter, Enter runs. Has media,
+                        laughs, slang, longest chat and longest streak
     c / v / w / r / x   Heat wall, versus, wrapped, receipt, DNA
     m                   Mixtape: the year's song on a cassette
     z                   Dream mode, which also starts after 3 minutes without a key
@@ -190,25 +195,65 @@ fn load_chats(
     order: Option<DateOrder>,
     stderr: &mut impl Write,
 ) -> anyhow::Result<(Vec<Chat>, Option<DateOrder>)> {
-    load_chats_with(files, order, stderr, scrollback::import::load)
+    load_chats_opt_record(files, order, stderr, true)
 }
 
+fn load_chats_opt_record(
+    files: &[PathBuf],
+    order: Option<DateOrder>,
+    stderr: &mut impl Write,
+    record: bool,
+) -> anyhow::Result<(Vec<Chat>, Option<DateOrder>)> {
+    let mut succeeded = Vec::new();
+    let res = load_chats_with_media(
+        files,
+        order,
+        stderr,
+        scrollback::import::load_with_media,
+        record.then_some(&mut succeeded),
+    )?;
+    if record && !succeeded.is_empty() {
+        onboard::record_recent(&succeeded);
+    }
+    Ok(res)
+}
+
+#[cfg(test)]
 fn load_chats_with(
     files: &[PathBuf],
     order: Option<DateOrder>,
     stderr: &mut impl Write,
     mut loader: impl FnMut(&Path, Option<DateOrder>) -> anyhow::Result<(String, Parsed)>,
 ) -> anyhow::Result<(Vec<Chat>, Option<DateOrder>)> {
+    load_chats_with_media(
+        files,
+        order,
+        stderr,
+        |p, o| loader(p, o).map(|(n, parsed)| (n, parsed, MediaSource::None)),
+        None,
+    )
+}
+
+fn load_chats_with_media(
+    files: &[PathBuf],
+    order: Option<DateOrder>,
+    stderr: &mut impl Write,
+    mut loader: impl FnMut(&Path, Option<DateOrder>) -> anyhow::Result<(String, Parsed, MediaSource)>,
+    mut succeeded: Option<&mut Vec<(String, PathBuf)>>,
+) -> anyhow::Result<(Vec<Chat>, Option<DateOrder>)> {
     let mut chats = Vec::new();
     let mut guessed = None;
 
     for path in files {
         match loader(path, order) {
-            Ok((name, parsed)) => {
+            Ok((name, parsed, media)) => {
                 if guessed.is_none() && parsed.order_guessed {
                     guessed = Some(parsed.order);
                 }
-                chats.push(Chat::new(name, parsed));
+                if let Some(list) = succeeded.as_deref_mut() {
+                    list.push((name.clone(), path.clone()));
+                }
+                chats.push(Chat::with_media(name, parsed, media));
             }
             Err(err) => {
                 let _ = writeln!(stderr, "{}: {err:#}", path.display());
@@ -245,7 +290,7 @@ impl Session {
     fn new(dates: Option<DateOrder>) -> Self {
         Self {
             app: App::new(Vec::new()),
-            screen: Screen::Open(OpenScreen::default()),
+            screen: Screen::Open(OpenScreen::with_recent(onboard::load_recent())),
             waiting: VecDeque::new(),
             first_new: 0,
             last_sender: None,
@@ -293,7 +338,7 @@ impl Session {
             }
             Err(_) => {
                 let text = String::from_utf8_lossy(&errors);
-                let mut open = OpenScreen::default();
+                let mut open = OpenScreen::with_recent(onboard::load_recent());
                 open.error = Some(text.trim().to_string());
                 self.screen = Screen::Open(open);
             }
@@ -308,7 +353,7 @@ impl Session {
         }
         self.waiting.clear();
         self.screen = if self.app.chats.is_empty() {
-            Screen::Open(OpenScreen::default())
+            Screen::Open(OpenScreen::with_recent(onboard::load_recent()))
         } else {
             Screen::Read
         };
@@ -361,7 +406,13 @@ impl Session {
         }
     }
 
-    fn draw(&mut self, frame: &mut ratatui::Frame, theme: &Theme, player: &Player) {
+    fn draw(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        theme: &Theme,
+        player: &Player,
+        media: &mut MediaEngine,
+    ) {
         match &mut self.screen {
             Screen::Open(open) => onboard::draw_open(frame, open, theme),
             Screen::Sides(sides) => {
@@ -372,7 +423,13 @@ impl Session {
             }
             Screen::Read => {
                 let song = player.view(self.app.date.year());
-                scrollback::ui::draw(frame, &mut self.app, theme, song.as_ref());
+                scrollback::ui::draw_with_media(
+                    frame,
+                    &mut self.app,
+                    theme,
+                    song.as_ref(),
+                    Some(media),
+                );
             }
         }
     }
@@ -397,12 +454,24 @@ impl Session {
                     Action::None => {}
                     Action::Quit => return Step::Quit,
                     Action::ToggleSong => return Step::ToggleSong,
-                    Action::Open => self.screen = Screen::Open(OpenScreen::default()),
+                    Action::Open => {
+                        self.screen = Screen::Open(OpenScreen::with_recent(onboard::load_recent()))
+                    }
                     Action::Sides => {
                         if let Some(chat) = self.app.chats.get(self.app.chat) {
                             self.screen = Screen::Sides(SidesScreen::new(chat, None));
                         }
                     }
+                    Action::PlayMedia {
+                        msg_index,
+                        audio_only,
+                    } => {
+                        return Step::PlayMedia {
+                            msg_index,
+                            audio_only,
+                        };
+                    }
+                    Action::StopMediaAudio => return Step::StopMediaAudio,
                 }
                 return Step::Continue;
             }
@@ -452,6 +521,11 @@ enum Step {
     Continue,
     Quit,
     ToggleSong,
+    PlayMedia {
+        msg_index: usize,
+        audio_only: bool,
+    },
+    StopMediaAudio,
     /// Open the system's file window.
     Browse,
     Load(Vec<PathBuf>),
@@ -462,6 +536,8 @@ fn run_loop(
     session: &mut Session,
     theme_source: &mut ThemeSource,
     player: &mut Player,
+    media: &mut MediaEngine,
+    media_player: &mut MediaPlayer,
 ) -> anyhow::Result<()> {
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
@@ -469,6 +545,7 @@ fn run_loop(
     let mut song_year = None;
     let mut picker: Option<Receiver<Picked>> = None;
     let mut mouse = false;
+    let mut prev_visual_state: Option<(bool, bool, bool, bool, usize, chrono::NaiveDate)> = None;
 
     loop {
         let reading = matches!(session.screen, Screen::Read);
@@ -490,17 +567,30 @@ fn run_loop(
         }
 
         if dirty {
-            terminal.draw(|f| session.draw(f, theme_source.current(), player))?;
+            // Clear terminal when leaving/entering overlays, views, fullscreen, dream, or day
+            // while image protocol is active so foot leaves no stale sixel pixels.
+            if media.enabled() {
+                let (dream, full, view, chat, date) = session.app.visual_state_key();
+                let state = (reading, dream, full, view, chat, date);
+                if prev_visual_state.is_some_and(|prev| prev != state) {
+                    let _ = terminal.clear();
+                }
+                prev_visual_state = Some(state);
+            }
+            terminal.draw(|f| session.draw(f, theme_source.current(), player, media))?;
             dirty = false;
         }
 
         session.app.playing = player.is_playing();
+        session.app.media_audio_playing = media_player.is_playing_audio();
         let pace = session.app.pace().filter(|_| reading);
         let base_poll = if let Some(pace) = pace {
             pace
+        } else if media.has_pending() {
+            MEDIA_POLL
         } else if picker.is_some() {
             PICKER_POLL
-        } else if player.is_playing() {
+        } else if player.is_playing() || media_player.is_playing_audio() {
             PLAYING_POLL
         } else {
             IDLE_POLL
@@ -513,7 +603,11 @@ fn run_loop(
         let mut step = Step::Continue;
         if event::poll(timeout)? {
             dirty = true;
-            step = session.handle(event::read()?);
+            let ev = event::read()?;
+            if media.enabled() && matches!(ev, Event::Resize(..)) {
+                let _ = terminal.clear();
+            }
+            step = session.handle(ev);
         } else if let Some(rx) = &picker {
             let picked = match rx.try_recv() {
                 Ok(picked) => Some(picked),
@@ -530,6 +624,33 @@ fn run_loop(
             Step::Continue => {}
             Step::Quit => break,
             Step::ToggleSong => player.toggle(session.app.date.year()),
+            Step::PlayMedia {
+                msg_index,
+                audio_only,
+            } => {
+                if player.is_playing() {
+                    player.toggle(session.app.date.year());
+                }
+                let entry = session.app.chats.get(session.app.chat).and_then(|chat| {
+                    let msg = chat.messages().get(msg_index)?;
+                    let mref = media::parse_ref(msg)?;
+                    chat.media.resolve(mref.name?)
+                });
+                match entry {
+                    Some(entry) => {
+                        if let Err(err) = media_player.play(&entry, audio_only) {
+                            session.app.notice = Some(err.into());
+                        }
+                    }
+                    None => session.app.notice = Some("not in this export".into()),
+                }
+                dirty = true;
+            }
+            Step::StopMediaAudio => {
+                media_player.stop();
+                session.app.media_audio_playing = false;
+                dirty = true;
+            }
             Step::Browse => {
                 if picker.is_none() {
                     picker = Some(picker::open());
@@ -537,7 +658,7 @@ fn run_loop(
             }
             Step::Load(paths) => {
                 // Big exports take a moment, so say so before reading.
-                terminal.draw(|f| session.draw(f, theme_source.current(), player))?;
+                terminal.draw(|f| session.draw(f, theme_source.current(), player, media))?;
                 session.load(&paths);
             }
         }
@@ -547,6 +668,13 @@ fn run_loop(
             dirty = true;
         }
 
+        if media.take_ready() {
+            dirty = true;
+        }
+        if media_player.poll() {
+            session.app.media_audio_playing = false;
+            dirty = true;
+        }
         if player.tick() {
             dirty = true;
         }
@@ -571,7 +699,8 @@ fn print_reports(config: &Config) -> anyhow::Result<()> {
         scrollback::sample::sample()
     } else {
         let mut stderr = io::stderr().lock();
-        let (chats, guessed) = load_chats(&config.files, config.dates, &mut stderr)?;
+        let (chats, guessed) =
+            load_chats_opt_record(&config.files, config.dates, &mut stderr, false)?;
         if let Some(order) = guessed {
             let _ = writeln!(stderr, "{}", date_order_notice(order));
         }
@@ -620,10 +749,22 @@ fn run() -> anyhow::Result<()> {
                 let _ = execute!(io::stdout(), DisableMouseCapture);
                 hook(info);
             }));
+            // Query graphics protocol once after entering the alternate screen and before reading events.
+            let mut media = MediaEngine::from_terminal();
+            let mut media_player = MediaPlayer::new();
+            session.app.images_enabled = media.enabled();
             // Bracketed paste delivers a dropped file's path in one piece.
             let _ = execute!(io::stdout(), EnableBracketedPaste);
-            let result = run_loop(&mut terminal, &mut session, &mut theme_source, &mut player);
+            let result = run_loop(
+                &mut terminal,
+                &mut session,
+                &mut theme_source,
+                &mut player,
+                &mut media,
+                &mut media_player,
+            );
             let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+            media_player.stop();
             ratatui::restore();
             player.stop();
             result

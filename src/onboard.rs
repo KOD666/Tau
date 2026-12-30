@@ -1,6 +1,6 @@
 //! The two screens before the chat: drop a file, then say who is who.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -31,6 +31,134 @@ pub enum OpenAction {
     Demo,
 }
 
+const MAX_RECENT: usize = 10;
+
+/// A recently opened chat export path (never stores chat contents or media).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentEntry {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+fn recent_file_from(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("tau/recent.json"));
+    }
+    home.filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/state/tau/recent.json"))
+}
+
+pub fn recent_file() -> Option<PathBuf> {
+    let xdg = std::env::var("XDG_STATE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    recent_file_from(xdg.as_deref(), home.as_deref())
+}
+
+fn load_recent_from(file: &Path) -> Vec<RecentEntry> {
+    let Ok(raw) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(path_str) = obj.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let path = PathBuf::from(path_str);
+        if !path.is_file() {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| recent_display_name(&path));
+        if !out.iter().any(|e: &RecentEntry| e.path == path) {
+            out.push(RecentEntry { name, path });
+        }
+        if out.len() >= MAX_RECENT {
+            break;
+        }
+    }
+    out
+}
+
+fn save_recent_to(file: &Path, entries: &[RecentEntry]) {
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let arr: Vec<serde_json::Value> = entries
+        .iter()
+        .take(MAX_RECENT)
+        .map(|e| {
+            serde_json::json!({
+                "name": e.name,
+                "path": e.path.to_string_lossy(),
+            })
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&arr) {
+        let _ = std::fs::write(file, json);
+    }
+}
+
+fn recent_display_name(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Chat")
+        .to_string()
+}
+
+pub fn load_recent() -> Vec<RecentEntry> {
+    recent_file()
+        .map(|f| load_recent_from(&f))
+        .unwrap_or_default()
+}
+
+pub fn record_recent(entries: &[(String, PathBuf)]) {
+    let Some(file) = recent_file() else {
+        return;
+    };
+    record_recent_in(&file, entries);
+}
+
+fn record_recent_in(file: &Path, new_entries: &[(String, PathBuf)]) {
+    let mut list = Vec::new();
+    for (name, path) in new_entries {
+        let abs = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !abs.is_file() {
+            continue;
+        }
+        let label = if name.trim().is_empty() {
+            recent_display_name(&abs)
+        } else {
+            name.clone()
+        };
+        if !list.iter().any(|e: &RecentEntry| e.path == abs) {
+            list.push(RecentEntry {
+                name: label,
+                path: abs,
+            });
+        }
+    }
+    for old in load_recent_from(file) {
+        if list.len() >= MAX_RECENT {
+            break;
+        }
+        if !list.iter().any(|e| e.path == old.path) {
+            list.push(old);
+        }
+    }
+    save_recent_to(file, &list);
+}
+
 /// The "drop your chat here" screen.
 #[derive(Debug, Default)]
 pub struct OpenScreen {
@@ -39,9 +167,26 @@ pub struct OpenScreen {
     pub loading: bool,
     /// The system's file window is open.
     pub browsing: bool,
+    /// Previously opened export paths (direct reopen with `Tab`).
+    pub recent: Vec<RecentEntry>,
+    pub recent_idx: usize,
     hover: bool,
     /// Where the drop area was last drawn, for clicks.
     zone: Rect,
+}
+
+impl OpenScreen {
+    pub fn with_recent(recent: Vec<RecentEntry>) -> Self {
+        Self {
+            recent,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_recent(&mut self, recent: Vec<RecentEntry>) {
+        self.recent = recent;
+        self.recent_idx = 0;
+    }
 }
 
 fn is_ctrl(k: &KeyEvent, letter: char) -> bool {
@@ -64,9 +209,26 @@ impl OpenScreen {
         if is_ctrl(&k, 'o') {
             return OpenAction::Browse;
         }
+        if is_ctrl(&k, 'd') {
+            return OpenAction::Demo;
+        }
         match k.code {
             KeyCode::Esc => return OpenAction::Leave,
-            KeyCode::Tab => return OpenAction::Demo,
+            KeyCode::Up if !self.recent.is_empty() => {
+                self.recent_idx = self.recent_idx.saturating_sub(1);
+                return OpenAction::None;
+            }
+            KeyCode::Down if !self.recent.is_empty() => {
+                self.recent_idx = (self.recent_idx + 1).min(self.recent.len() - 1);
+                return OpenAction::None;
+            }
+            KeyCode::Tab => {
+                if let Some(entry) = self.recent.get(self.recent_idx) {
+                    self.error = None;
+                    return OpenAction::Load(vec![entry.path.clone()]);
+                }
+                return OpenAction::Demo;
+            }
             KeyCode::Enter => return self.submit(),
             KeyCode::Backspace => {
                 self.input.pop();
@@ -402,7 +564,9 @@ pub fn draw_open(f: &mut Frame, screen: &mut OpenScreen, theme: &Theme) {
     // Roomier when the window allows it.
     let air = u16::from(area.height >= 30);
     let logo: &[&str] = if air == 1 { &LOGO } else { &SMALL_LOGO };
-    let block = centered(area, 62, logo.len() as u16 + 14 + 4 * air);
+    let recent_rows = screen.recent.len().min(3) as u16;
+    let recent_h = if recent_rows > 0 { recent_rows + 1 } else { 0 };
+    let block = centered(area, 62, logo.len() as u16 + 14 + 4 * air + recent_h);
 
     let mut y = block.y;
     for (i, line) in logo.iter().enumerate() {
@@ -460,12 +624,65 @@ pub fn draw_open(f: &mut Frame, screen: &mut OpenScreen, theme: &Theme) {
         render_line(buf, row, Line::from(Span::styled(text, style)));
     }
 
-    let keys = [
-        ("enter", "open"),
-        ("ctrl-o", "browse"),
-        ("tab", "demo"),
-        ("esc", "leave"),
-    ];
+    let mut keys_y = status.bottom();
+    if !screen.recent.is_empty() {
+        let label_y = status.bottom();
+        render_line(
+            buf,
+            Rect::new(field.x, label_y, field.width, 1),
+            Line::from(Span::styled("Recent (Tab to open)", muted)),
+        );
+        let max_show = screen.recent.len().min(3);
+        let start = if screen.recent_idx >= max_show {
+            screen.recent_idx + 1 - max_show
+        } else {
+            0
+        };
+        for (row_i, (idx, entry)) in screen
+            .recent
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_show)
+            .enumerate()
+        {
+            let y = label_y + 1 + row_i as u16;
+            let sel = idx == screen.recent_idx;
+            let mark = if sel { "▸ " } else { "  " };
+            let name = truncate_ellipsis(&entry.name, 20);
+            let room = usize::from(field.width).saturating_sub(mark.len() + name.width() + 2);
+            let path_text = truncate_start(&entry.path.to_string_lossy(), room);
+            let name_style = if sel { accent.add_modifier(bold) } else { ink };
+            render_line(
+                buf,
+                Rect::new(field.x, y, field.width, 1),
+                Line::from(vec![
+                    Span::styled(mark, accent),
+                    Span::styled(name, name_style),
+                    Span::styled("  ", muted),
+                    Span::styled(path_text, muted),
+                ]),
+            );
+        }
+        keys_y = label_y + 1 + max_show as u16 + u16::from(air == 1);
+    }
+
+    let keys: Vec<(&str, &str)> = if screen.recent.is_empty() {
+        vec![
+            ("enter", "open"),
+            ("ctrl-o", "browse"),
+            ("tab", "demo"),
+            ("esc", "leave"),
+        ]
+    } else {
+        vec![
+            ("tab", "recent"),
+            ("enter", "open"),
+            ("ctrl-o", "browse"),
+            ("ctrl-d", "demo"),
+            ("esc", "leave"),
+        ]
+    };
     // The gap after the last hint doesn't count.
     let w = keys
         .iter()
@@ -473,15 +690,7 @@ pub fn draw_open(f: &mut Frame, screen: &mut OpenScreen, theme: &Theme) {
         .sum::<usize>()
         - 3;
     let bar = centered(block, w as u16, 1);
-    draw_keys(
-        buf,
-        Rect {
-            y: status.bottom(),
-            ..bar
-        },
-        &keys,
-        theme,
-    );
+    draw_keys(buf, Rect { y: keys_y, ..bar }, &keys, theme);
 }
 
 pub fn draw_sides(f: &mut Frame, screen: &SidesScreen, chat: &Chat, theme: &Theme) {
@@ -748,5 +957,38 @@ mod tests {
             t.draw(|f| draw_open(f, &mut open, &theme)).unwrap();
             t.draw(|f| draw_sides(f, &sides, &c, &theme)).unwrap();
         }
+    }
+
+    #[test]
+    fn remembers_recent_paths_and_tab_opens_them() {
+        let tmp = std::env::temp_dir().join("tau_test_recent_chats");
+        let _ = std::fs::create_dir_all(&tmp);
+        let file = tmp.join("recent.json");
+        let chat_a = tmp.join("alpha.txt");
+        let chat_b = tmp.join("beta.md");
+        std::fs::write(&chat_a, "hi").unwrap();
+        std::fs::write(&chat_b, "yo").unwrap();
+
+        record_recent_in(&file, &[("Alpha".into(), chat_a.clone())]);
+        record_recent_in(&file, &[("Beta".into(), chat_b.clone())]);
+        let loaded = load_recent_from(&file);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "Beta");
+        assert_eq!(loaded[1].name, "Alpha");
+
+        let mut open = OpenScreen::with_recent(loaded);
+        assert_eq!(open.key(press(KeyCode::Down)), OpenAction::None);
+        assert_eq!(open.recent_idx, 1);
+        assert_eq!(
+            open.key(press(KeyCode::Tab)),
+            OpenAction::Load(vec![chat_a.canonicalize().unwrap()])
+        );
+        assert_eq!(open.key(press(KeyCode::Char('d'))), OpenAction::None);
+        assert_eq!(
+            open.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            OpenAction::Demo
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

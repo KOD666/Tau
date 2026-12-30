@@ -3,6 +3,7 @@ use std::ops::{Bound, Range};
 
 use chrono::{Datelike, NaiveDate};
 
+use crate::media::{self, MediaItem, MediaSource};
 use crate::parse::{Kind, Message, Parsed};
 use crate::stats::Stats;
 
@@ -12,13 +13,19 @@ pub struct Chat {
     pub people: Vec<String>,
     /// The sender: whoever's messages sit on the right. Everyone else is a receiver.
     pub me: Option<u16>,
+    pub media: MediaSource,
+    media_items: Vec<MediaItem>,
     messages: Vec<Message>,
     day_ranges: BTreeMap<NaiveDate, Range<usize>>,
     stats: Stats,
 }
 
 impl Chat {
-    pub fn new(name: String, mut p: Parsed) -> Chat {
+    pub fn new(name: String, p: Parsed) -> Chat {
+        Self::with_media(name, p, MediaSource::None)
+    }
+
+    pub fn with_media(name: String, mut p: Parsed, media: MediaSource) -> Chat {
         p.messages.sort_by_key(|m| m.at);
 
         let mut day_ranges = BTreeMap::new();
@@ -32,14 +39,21 @@ impl Chat {
             day_ranges.insert(day, start..i);
         }
 
+        let media_items = media::collect_items(&p.messages, &media);
         Chat {
             name,
             people: p.people,
             me: None,
+            media,
+            media_items,
             stats: Stats::new(&p.messages),
             messages: p.messages,
             day_ranges,
         }
+    }
+
+    pub fn media_items(&self) -> &[MediaItem] {
+        &self.media_items
     }
 
     pub fn stats(&self) -> &Stats {

@@ -6,11 +6,21 @@ use std::process::{Command, Stdio};
 use anyhow::Context;
 use zip::ZipArchive;
 
+use crate::media::{MediaSource, ZipEntryMeta};
 use crate::parse::{DateOrder, Parsed};
+use zip::CompressionMethod;
 
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn load(path: &Path, order: Option<DateOrder>) -> anyhow::Result<(String, Parsed)> {
+    let (name, parsed, _) = load_with_media(path, order)?;
+    Ok((name, parsed))
+}
+
+pub fn load_with_media(
+    path: &Path,
+    order: Option<DateOrder>,
+) -> anyhow::Result<(String, Parsed, MediaSource)> {
     load_with_cap(path, order, MAX_BYTES)
 }
 
@@ -18,7 +28,7 @@ fn load_with_cap(
     path: &Path,
     order: Option<DateOrder>,
     cap: u64,
-) -> anyhow::Result<(String, Parsed)> {
+) -> anyhow::Result<(String, Parsed, MediaSource)> {
     let mut file =
         File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     if file.metadata()?.is_dir() {
@@ -35,16 +45,21 @@ fn load_with_cap(
             .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
     };
 
-    let (chat_name, text) = if magic.starts_with(b"PK") || has_ext("zip") {
-        let (entry_name, text) = read_zip(BufReader::new(file), cap)?;
+    let (chat_name, text, media) = if magic.starts_with(b"PK") || has_ext("zip") {
+        let (entry_name, text, metas) = read_zip_indexed(BufReader::new(file), cap)?;
         let text = if entry_name.to_ascii_lowercase().ends_with(".md") {
             plain_markdown(&text)
         } else {
             text
         };
-        (chat_name_from_zip(path, &entry_name), text)
+        let media = MediaSource::zip_index_from_entries(path.to_path_buf(), metas);
+        (chat_name_from_zip(path, &entry_name), text, media)
     } else if magic == b"%PDF-" {
-        (chat_name_from_path(path), read_pdf(file, cap)?)
+        (
+            chat_name_from_path(path),
+            read_pdf(file, cap)?,
+            MediaSource::None,
+        )
     } else {
         let text = read_text(BufReader::new(file), cap)?;
         let text = if has_ext("md") || has_ext("markdown") {
@@ -52,11 +67,22 @@ fn load_with_cap(
         } else {
             text
         };
-        (chat_name_from_path(path), text)
+        let media = path
+            .parent()
+            .map(|dir| {
+                let dir = if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir
+                };
+                MediaSource::from_folder(dir.to_path_buf())
+            })
+            .unwrap_or_default();
+        (chat_name_from_path(path), text, media)
     };
 
     let parsed = crate::parse::parse(&text, order)?;
-    Ok((chat_name, parsed))
+    Ok((chat_name, parsed, media))
 }
 
 fn plain_markdown(text: &str) -> String {
@@ -109,9 +135,19 @@ fn plain_pdf(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn read_zip<R: Read + Seek>(r: R, cap: u64) -> anyhow::Result<(String, String)> {
+    let (name, text, _) = read_zip_indexed(r, cap)?;
+    Ok((name, text))
+}
+
+fn read_zip_indexed<R: Read + Seek>(
+    r: R,
+    cap: u64,
+) -> anyhow::Result<(String, String, Vec<ZipEntryMeta>)> {
     let mut archive = ZipArchive::new(r).context("failed to read zip archive")?;
     let mut best: Option<(u8, u64, usize, String)> = None;
+    let mut metas = Vec::new();
 
     for idx in 0..archive.len() {
         let entry = archive.by_index_data(idx)?;
@@ -134,8 +170,16 @@ fn read_zip<R: Read + Seek>(r: R, cap: u64) -> anyhow::Result<(String, String)> 
             continue;
         }
 
+        let size = entry.size();
+        let stored = entry.compression() == CompressionMethod::Stored;
         let base = entry_basename(&name);
         if chat_stem(base).is_none() {
+            metas.push(ZipEntryMeta {
+                entry_name: name,
+                index: idx,
+                size,
+                stored,
+            });
             continue;
         }
 
@@ -151,14 +195,20 @@ fn read_zip<R: Read + Seek>(r: R, cap: u64) -> anyhow::Result<(String, String)> 
             0
         };
 
-        let size = entry.size();
         let replace = match &best {
             None => true,
             Some((best_prio, best_size, _, _)) => (priority, size) > (*best_prio, *best_size),
         };
         if replace {
-            best = Some((priority, size, idx, name));
+            best = Some((priority, size, idx, name.clone()));
         }
+        // Keep non-chat .txt/.md attachments indexed too (e.g., if a user sent a .txt file).
+        metas.push(ZipEntryMeta {
+            entry_name: name,
+            index: idx,
+            size,
+            stored,
+        });
     }
 
     let Some((_, _, best_idx, entry_name)) = best else {
@@ -167,7 +217,7 @@ fn read_zip<R: Read + Seek>(r: R, cap: u64) -> anyhow::Result<(String, String)> 
 
     let entry = archive.by_index(best_idx)?;
     let text = read_text(entry, cap)?;
-    Ok((entry_name, text))
+    Ok((entry_name, text, metas))
 }
 
 fn read_text<R: Read>(r: R, cap: u64) -> anyhow::Result<String> {

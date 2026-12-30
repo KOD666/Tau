@@ -7,6 +7,7 @@ pub mod dna;
 pub mod dream;
 pub mod fun;
 pub mod import;
+pub mod media;
 pub mod model;
 pub mod onboard;
 pub mod parse;

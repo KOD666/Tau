@@ -13,7 +13,8 @@ use crate::ui::{draw_box, fill_bg, render_line, scroll_window, selection_style, 
 pub(crate) const PANEL_W: u16 = 44;
 
 /// Name as typed, then what it does. `YEAR` and `DATE` stand for what you add.
-pub(crate) const COMMANDS: [(&str, &str); 29] = [
+pub(crate) const COMMANDS: [(&str, &str); 30] = [
+    ("media", "photos, videos, stickers"),
     ("heat", "every day of every year"),
     ("versus", "you against them"),
     ("wrapped", "the year as cards"),

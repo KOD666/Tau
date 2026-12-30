@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{display_text, wrap_text};
 use crate::dna;
 use crate::fun;
+use crate::media::{self, MediaFilter, MediaItem};
 use crate::model::Chat;
 use crate::receipt;
 use crate::stats::{Person, Totals, short_number};
@@ -46,6 +47,11 @@ pub(crate) enum View {
         sides: [u16; 2],
     },
     Tape,
+    Media {
+        filter: MediaFilter,
+        selected: usize,
+        cols: usize,
+    },
 }
 
 /// What the screens are drawn from.
@@ -72,6 +78,10 @@ pub(crate) enum Outcome {
     /// Go this many years on or back.
     Year(isize),
     ToggleSong,
+    /// Open media item at `chat.messages()[idx]`.
+    OpenMedia(usize),
+    /// Jump to exact message `chat.messages()[idx]` in the chat.
+    JumpMsg(usize),
 }
 
 /// How long the opening animations take, in seconds.
@@ -115,7 +125,10 @@ impl View {
 
     /// Whether it opens with an animation.
     pub fn animates(&self) -> bool {
-        !matches!(self, View::Heat { .. } | View::Dna { .. } | View::Tape)
+        !matches!(
+            self,
+            View::Heat { .. } | View::Dna { .. } | View::Tape | View::Media { .. }
+        )
     }
 
     /// Whether it keeps moving for as long as someone is there.
@@ -132,11 +145,20 @@ impl View {
             View::Receipt { .. } => 'r',
             View::Dna { .. } => 'x',
             View::Tape => 'm',
+            View::Media { .. } => 'a',
         }
     }
 
     pub fn keys(&self) -> &'static [(&'static str, &'static str)] {
         match self {
+            View::Media { .. } => &[
+                ("←→↑↓", "choose"),
+                ("enter", "open"),
+                ("g", "go to message"),
+                ("t", "type"),
+                ("PgUp/PgDn", "month"),
+                ("esc", "close"),
+            ],
             View::Heat { .. } => &[
                 ("←→", "week"),
                 ("↑↓", "day"),
@@ -190,6 +212,7 @@ impl View {
             View::Receipt { year: None, .. } => "Receipt".into(),
             View::Dna { .. } => "Chat DNA".into(),
             View::Tape => format!("Mixtape {year}"),
+            View::Media { .. } => "Media".into(),
             View::Receipt { year: Some(y), .. } => format!("Receipt {y}"),
         }
     }
@@ -312,8 +335,106 @@ impl View {
                 *week = week.saturating_add_signed(weeks).min(dna::last_week(chat));
                 Outcome::Stay
             }
+            View::Media {
+                filter,
+                selected,
+                cols,
+            } => {
+                let items = filtered_media_items(chat.media_items(), *filter);
+                let len = items.len();
+                let step = (*cols).max(1);
+                match code {
+                    KeyCode::Char('t') => {
+                        *filter = filter.next();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(item) = items.get(*selected) {
+                            return Outcome::OpenMedia(item.msg_index);
+                        }
+                    }
+                    KeyCode::Char('g') => {
+                        if let Some(item) = items.get(*selected) {
+                            return Outcome::JumpMsg(item.msg_index);
+                        }
+                    }
+                    KeyCode::Left | KeyCode::Char('f' | 'h') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Right | KeyCode::Char('j' | 'l') => {
+                        if len > 0 {
+                            *selected = (*selected + 1).min(len - 1);
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(step);
+                    }
+                    KeyCode::Down | KeyCode::Char('d') => {
+                        if len > 0 {
+                            *selected = (*selected + step).min(len - 1);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if let Some(cur) = items.get(*selected) {
+                            let ym = (cur.year, cur.month);
+                            if let Some(pos) = items[..*selected]
+                                .iter()
+                                .rposition(|it| (it.year, it.month) != ym)
+                            {
+                                let prev_ym = (items[pos].year, items[pos].month);
+                                *selected = items
+                                    .iter()
+                                    .position(|it| (it.year, it.month) == prev_ym)
+                                    .unwrap_or(pos);
+                            } else {
+                                *selected = 0;
+                            }
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        if let Some(cur) = items.get(*selected) {
+                            let ym = (cur.year, cur.month);
+                            if let Some(pos) = items[*selected + 1..]
+                                .iter()
+                                .position(|it| (it.year, it.month) != ym)
+                            {
+                                *selected = *selected + 1 + pos;
+                            } else if len > 0 {
+                                *selected = len - 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Outcome::Stay
+            }
         }
     }
+}
+
+pub(crate) fn filtered_media_items(items: &[MediaItem], filter: MediaFilter) -> Vec<&MediaItem> {
+    items.iter().filter(|it| filter.matches(it.kind)).collect()
+}
+
+pub(crate) fn media_filter_counts(items: &[MediaItem]) -> [usize; 6] {
+    let mut counts = [0usize; 6];
+    for item in items {
+        counts[0] += 1;
+        let idx = match item.kind.filter() {
+            MediaFilter::All => 0,
+            MediaFilter::Photos => 1,
+            MediaFilter::Videos => 2,
+            MediaFilter::Stickers => 3,
+            MediaFilter::Voice => 4,
+            MediaFilter::Files => 5,
+        };
+        counts[idx] += 1;
+    }
+    counts
+}
+
+pub(crate) fn media_has_any_present(items: &[MediaItem]) -> bool {
+    media::has_any_present(items)
 }
 
 pub(crate) fn draw(buf: &mut Buffer, rect: Rect, view: &mut View, scene: &Scene) {
@@ -345,6 +466,7 @@ pub(crate) fn draw(buf: &mut Buffer, rect: Rect, view: &mut View, scene: &Scene)
         }
         &mut View::Dna { week, sides } => dna::draw(buf, rect, week, sides, scene),
         View::Tape => tape::draw(buf, rect, scene),
+        View::Media { .. } => {}
         View::Receipt { year, top } => receipt::draw(buf, rect, chat, *year, top, age, theme),
     }
 }

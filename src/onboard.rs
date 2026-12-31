@@ -530,7 +530,7 @@ fn draw_title(buf: &mut Buffer, rect: Rect, step: &str, theme: &Theme) {
 }
 
 /// The tau logo, for roomy windows and for small ones.
-const LOGO: [&str; 9] = [
+pub(crate) const LOGO: [&str; 9] = [
     "  ▗▟█████████████",
     " ▟█▀▀▀▀███▀▀▀▀▀▀▀",
     "▐▛     ███       ",
@@ -541,7 +541,7 @@ const LOGO: [&str; 9] = [
     "       ▜██▙  ▗▟▛ ",
     "        ▀█████▀  ",
 ];
-const SMALL_LOGO: [&str; 5] = [
+pub(crate) const SMALL_LOGO: [&str; 5] = [
     " ▟████████",
     "▟▘  ██    ",
     "    ██    ",
@@ -551,10 +551,18 @@ const SMALL_LOGO: [&str; 5] = [
 
 pub fn draw_open(f: &mut Frame, screen: &mut OpenScreen, theme: &Theme) {
     let area = f.area();
-    let buf = f.buffer_mut();
+    draw_open_buf(f.buffer_mut(), area, screen, theme);
+}
+
+pub(crate) fn draw_open_buf(
+    buf: &mut Buffer,
+    area: Rect,
+    screen: &mut OpenScreen,
+    theme: &Theme,
+) -> Option<Rect> {
     screen.zone = Rect::default();
     if !big_enough(buf, area, theme) {
-        return;
+        return None;
     }
 
     let ink = Style::default().fg(theme.ink);
@@ -567,6 +575,13 @@ pub fn draw_open(f: &mut Frame, screen: &mut OpenScreen, theme: &Theme) {
     let recent_rows = screen.recent.len().min(3) as u16;
     let recent_h = if recent_rows > 0 { recent_rows + 1 } else { 0 };
     let block = centered(area, 62, logo.len() as u16 + 14 + 4 * air + recent_h);
+    let logo_w = logo.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
+    let logo_rect = Rect::new(
+        block.x + block.width.saturating_sub(logo_w) / 2,
+        block.y,
+        logo_w.min(block.width),
+        logo.len() as u16,
+    );
 
     let mut y = block.y;
     for (i, line) in logo.iter().enumerate() {
@@ -691,6 +706,7 @@ pub fn draw_open(f: &mut Frame, screen: &mut OpenScreen, theme: &Theme) {
         - 3;
     let bar = centered(block, w as u16, 1);
     draw_keys(buf, Rect { y: keys_y, ..bar }, &keys, theme);
+    Some(logo_rect)
 }
 
 pub fn draw_sides(f: &mut Frame, screen: &SidesScreen, chat: &Chat, theme: &Theme) {

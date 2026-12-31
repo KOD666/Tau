@@ -3,12 +3,14 @@
 pub mod app;
 pub mod backdrop;
 pub mod command;
+pub mod dial;
 pub mod dna;
 pub mod dream;
 pub mod fun;
 pub mod import;
 pub mod media;
 pub mod model;
+pub mod motion;
 pub mod onboard;
 pub mod parse;
 pub mod pet;

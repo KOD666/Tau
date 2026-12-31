@@ -15,7 +15,7 @@ const MAX_READ_BUF: usize = 64 * 1024;
 const MAX_WRITE_BUF: usize = 8 * 1024;
 
 #[cfg(unix)]
-mod unix_ipc {
+pub(crate) mod unix_ipc {
     use std::io::{self, Read, Write};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -27,24 +27,24 @@ mod unix_ipc {
     use super::{MAX_READ_BUF, MAX_WRITE_BUF};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum SendError {
+    pub(crate) enum SendError {
         Full,
         Closed,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
-    pub(super) enum Update {
+    pub(crate) enum Update {
         TimePos(f64),
         Duration(f64),
         Pause(bool),
     }
 
-    pub(super) enum PollOutcome {
+    pub(crate) enum PollOutcome {
         Open(Vec<Update>),
         Closed { failed_before_ipc: bool },
     }
 
-    pub(super) struct Session {
+    pub(crate) struct Session {
         stream: UnixStream,
         child: Option<Child>,
         read_buf: Vec<u8>,
@@ -54,7 +54,7 @@ mod unix_ipc {
     }
 
     impl Session {
-        pub(super) fn spawn(mpv_bin: &Path, song_path: &Path) -> io::Result<Self> {
+        pub(crate) fn spawn(mpv_bin: &Path, song_path: &Path) -> io::Result<Self> {
             let (parent_end, child_end) = UnixStream::pair()?;
             parent_end.set_nonblocking(true)?;
 
@@ -98,7 +98,7 @@ mod unix_ipc {
         }
 
         #[cfg(test)]
-        pub(super) fn from_stream(stream: UnixStream) -> io::Result<Self> {
+        pub(crate) fn from_stream(stream: UnixStream) -> io::Result<Self> {
             stream.set_nonblocking(true)?;
             Ok(Self {
                 stream,
@@ -169,7 +169,7 @@ mod unix_ipc {
             self.send_raw(cmd)
         }
 
-        pub(super) fn poll(&mut self) -> PollOutcome {
+        pub(crate) fn poll(&mut self) -> PollOutcome {
             let mut updates = Vec::new();
             let mut chunk = [0u8; 4096];
             let mut closed = matches!(self.flush_writes(), Err(SendError::Closed));
@@ -282,7 +282,7 @@ mod unix_ipc {
             }
         }
 
-        pub(super) fn close_and_did_fail_before_ipc(&mut self) -> bool {
+        pub(crate) fn close_and_did_fail_before_ipc(&mut self) -> bool {
             let Some(mut child) = self.child.take() else {
                 return false;
             };
@@ -297,7 +297,7 @@ mod unix_ipc {
             !self.received_ipc && status.is_some_and(|s| !s.success())
         }
 
-        pub(super) fn stop(mut self) {
+        pub(crate) fn stop(mut self) {
             let _ = self.send_raw(b"{\"command\":[\"quit\"]}\n");
             drop(self.stream);
             if let Some(mut child) = self.child.take() {

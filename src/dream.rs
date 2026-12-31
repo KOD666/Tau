@@ -48,7 +48,7 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-fn deleted(text: &str) -> bool {
+pub(crate) fn deleted(text: &str) -> bool {
     let text = text.trim().trim_end_matches('.');
     text == "This message was deleted" || text == "You deleted this message"
 }

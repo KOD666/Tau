@@ -3,8 +3,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -870,35 +871,49 @@ pub fn decode_image_limited(bytes: &[u8]) -> Result<DynamicImage, String> {
     })
 }
 
-fn load_video_poster(entry: &ResolvedEntry) -> Result<DynamicImage, String> {
-    let input = match entry {
+enum FfmpegInput {
+    Arg(String),
+    PipeStdin(Vec<u8>),
+}
+
+fn ffmpeg_input(entry: &ResolvedEntry, allow_pipe: bool) -> Result<FfmpegInput, String> {
+    match entry {
         ResolvedEntry::File { path, .. } => {
             if !path.is_file() {
                 return Err("missing".into());
             }
-            path.to_string_lossy().into_owned()
+            Ok(FfmpegInput::Arg(path.to_string_lossy().into_owned()))
         }
         ResolvedEntry::Zip { zip_path, meta } => {
-            if !meta.stored {
-                return Err("no poster".into());
-            }
-            let file = File::open(zip_path).map_err(|_| "zip moved".to_string())?;
-            let mut archive =
-                ZipArchive::new(BufReader::new(file)).map_err(|_| "zip corrupt".to_string())?;
-            let zf = archive
-                .by_index_raw(meta.index)
-                .map_err(|_| "missing".to_string())?;
-            let Some(start) = zf.data_start() else {
-                return Err("no poster".into());
-            };
-            let end = start.saturating_add(meta.size);
             let path_str = zip_path.to_string_lossy();
             // subfile protocol splits options on `,` and `:`, so skip unsafe paths cleanly.
-            if path_str.contains([',', ':']) {
-                return Err("no poster".into());
+            if meta.stored && !path_str.contains([',', ':']) {
+                let file = File::open(zip_path).map_err(|_| "zip moved".to_string())?;
+                let mut archive =
+                    ZipArchive::new(BufReader::new(file)).map_err(|_| "zip corrupt".to_string())?;
+                let zf = archive
+                    .by_index_raw(meta.index)
+                    .map_err(|_| "missing".to_string())?;
+                if let Some(start) = zf.data_start() {
+                    let end = start.saturating_add(meta.size);
+                    return Ok(FfmpegInput::Arg(format!(
+                        "subfile,,start,{start},end,{end},,:{path_str}"
+                    )));
+                }
             }
-            format!("subfile,,start,{start},end,{end},,:{path_str}")
+            if allow_pipe {
+                let bytes = read_entry_capped(entry, MAX_IMAGE_BYTES)?;
+                Ok(FfmpegInput::PipeStdin(bytes))
+            } else {
+                Err("no poster".into())
+            }
         }
+    }
+}
+
+fn load_video_poster(entry: &ResolvedEntry) -> Result<DynamicImage, String> {
+    let FfmpegInput::Arg(input) = ffmpeg_input(entry, false)? else {
+        return Err("no poster".into());
     };
 
     let mut child = Command::new("ffmpeg")
@@ -944,23 +959,239 @@ fn load_video_poster(entry: &ResolvedEntry) -> Result<DynamicImage, String> {
     decode_image_limited(&bytes)
 }
 
+// ---- Voice note waveform & playback state
+
+pub const WAVEFORM_BARS: usize = 30;
+pub const EVEN_BARS: [f32; WAVEFORM_BARS] = [0.5; WAVEFORM_BARS];
+const MAX_WAVEFORM_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceState {
+    pub msg_index: usize,
+    pub pos: f64,
+    pub duration: f64,
+    pub peaks: [f32; WAVEFORM_BARS],
+}
+
+/// Reduce mono signed 16-bit PCM samples into `WAVEFORM_BARS` normalized peaks (0.0..=1.0).
+/// Returns `EVEN_BARS` when empty, `buckets == 0`, or all samples are zero.
+pub fn reduce_peaks(samples: &[i16], buckets: usize) -> [f32; WAVEFORM_BARS] {
+    let n = buckets.min(WAVEFORM_BARS);
+    if samples.is_empty() || n == 0 {
+        return EVEN_BARS;
+    }
+    let mut raw = [0u32; WAVEFORM_BARS];
+    let mut max_peak = 0u32;
+    let len = samples.len();
+    for (b, slot) in raw.iter_mut().take(n).enumerate() {
+        let start = b * len / n;
+        let end = ((b + 1) * len / n).max(start + 1).min(len);
+        let peak = samples[start..end]
+            .iter()
+            .map(|&s| u32::from(s.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        *slot = peak;
+        if peak > max_peak {
+            max_peak = peak;
+        }
+    }
+    if max_peak == 0 {
+        return EVEN_BARS;
+    }
+    let mut out = [0.0; WAVEFORM_BARS];
+    for b in 0..n {
+        out[b] = (raw[b] as f32 / max_peak as f32).clamp(0.0, 1.0);
+    }
+    out
+}
+
+fn extract_waveform_with(ffmpeg_bin: &Path, entry: &ResolvedEntry) -> [f32; WAVEFORM_BARS] {
+    if !cfg!(unix) {
+        return EVEN_BARS;
+    }
+    let Ok(input) = ffmpeg_input(entry, true) else {
+        return EVEN_BARS;
+    };
+    let (input_arg, stdin_bytes, stdin_cfg) = match input {
+        FfmpegInput::Arg(arg) => (arg, None, Stdio::null()),
+        FfmpegInput::PipeStdin(bytes) => ("pipe:0".to_string(), Some(bytes), Stdio::piped()),
+    };
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-v", "error"]);
+    if stdin_bytes.is_none() {
+        cmd.arg("-nostdin");
+    }
+    cmd.args([
+        "-i", &input_arg, "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+    ])
+    .stdin(stdin_cfg)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return EVEN_BARS;
+    };
+
+    // Write piped stdin on a separate thread so large entries never deadlock stdout reading.
+    let writer = stdin_bytes.and_then(|bytes| {
+        let mut stdin = child.stdin.take()?;
+        Some(thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&bytes);
+        }))
+    });
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = writer {
+            let _ = h.join();
+        }
+        return EVEN_BARS;
+    };
+
+    let read_res = read_reader_capped(stdout, MAX_WAVEFORM_BYTES);
+    if read_res.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    if let Some(h) = writer {
+        let _ = h.join();
+    }
+
+    let Ok(bytes) = read_res else {
+        return EVEN_BARS;
+    };
+    if !status.is_ok_and(|s| s.success()) || bytes.len() < 2 {
+        return EVEN_BARS;
+    }
+    let samples: Vec<i16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_le_bytes(c))
+        .collect();
+    reduce_peaks(&samples, WAVEFORM_BARS)
+}
+
 // ---- External playback via mpv (argument array, no shell)
+
+struct WaveformResult {
+    generation: u64,
+    peaks: [f32; WAVEFORM_BARS],
+}
 
 pub struct MediaPlayer {
     child: Option<Child>,
+    #[cfg(unix)]
+    audio_session: Option<crate::song::unix_ipc::Session>,
     pub audio_active: bool,
+    voice: Option<VoiceState>,
+    pos_changed: bool,
+    wave_gen: Arc<AtomicU64>,
+    wave_slot: Arc<Mutex<Option<WaveformResult>>>,
 }
 
 impl MediaPlayer {
     pub fn new() -> Self {
         Self {
             child: None,
+            #[cfg(unix)]
+            audio_session: None,
             audio_active: false,
+            voice: None,
+            pos_changed: false,
+            wave_gen: Arc::new(AtomicU64::new(0)),
+            wave_slot: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Reap an exited child process if any. Returns true if state changed.
+    fn invalidate_waveform(&mut self) -> u64 {
+        let next = self.wave_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut slot) = self.wave_slot.lock() {
+            *slot = None;
+        }
+        next
+    }
+
+    fn drain_waveform(&mut self) {
+        let current = self.wave_gen.load(Ordering::Acquire);
+        let ready = self.wave_slot.lock().ok().and_then(|mut slot| slot.take());
+        let Some(res) = ready else {
+            return;
+        };
+        if res.generation != current {
+            return;
+        }
+        if let Some(voice) = self.voice.as_mut()
+            && voice.peaks != res.peaks
+        {
+            voice.peaks = res.peaks;
+            self.pos_changed = true;
+        }
+    }
+
+    fn spawn_waveform(&mut self, ffmpeg_bin: &Path, entry: &ResolvedEntry) -> u64 {
+        let generation = self.invalidate_waveform();
+        let entry = entry.clone();
+        let ffmpeg_bin = ffmpeg_bin.to_path_buf();
+        let wave_gen = Arc::clone(&self.wave_gen);
+        let wave_slot = Arc::clone(&self.wave_slot);
+        thread::spawn(move || {
+            let peaks = extract_waveform_with(&ffmpeg_bin, &entry);
+            if wave_gen.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Ok(mut slot) = wave_slot.lock()
+                && wave_gen.load(Ordering::Acquire) == generation
+            {
+                *slot = Some(WaveformResult { generation, peaks });
+            }
+        });
+        generation
+    }
+
+    /// Reap an exited child/IPC session if any. Returns true iff audio ended.
+    /// Position, duration, and waveform updates set `take_position_changed()`.
     pub fn poll(&mut self) -> bool {
+        #[cfg(unix)]
+        if let Some(session) = self.audio_session.as_mut() {
+            match session.poll() {
+                crate::song::unix_ipc::PollOutcome::Open(updates) => {
+                    if let Some(voice) = self.voice.as_mut() {
+                        for update in updates {
+                            match update {
+                                crate::song::unix_ipc::Update::TimePos(pos) => {
+                                    if (voice.pos - pos).abs() > f64::EPSILON {
+                                        voice.pos = pos;
+                                        self.pos_changed = true;
+                                    }
+                                }
+                                crate::song::unix_ipc::Update::Duration(dur) => {
+                                    if (voice.duration - dur).abs() > f64::EPSILON {
+                                        voice.duration = dur;
+                                        self.pos_changed = true;
+                                    }
+                                }
+                                crate::song::unix_ipc::Update::Pause(_) => {}
+                            }
+                        }
+                    }
+                    self.drain_waveform();
+                    return false;
+                }
+                crate::song::unix_ipc::PollOutcome::Closed { .. } => {
+                    self.audio_session = None;
+                    self.audio_active = false;
+                    self.voice = None;
+                    self.pos_changed = false;
+                    self.invalidate_waveform();
+                    return true;
+                }
+            }
+        }
+
         let Some(child) = self.child.as_mut() else {
             return false;
         };
@@ -969,13 +1200,38 @@ impl MediaPlayer {
                 self.child = None;
                 let was_audio = self.audio_active;
                 self.audio_active = false;
+                self.voice = None;
+                self.pos_changed = false;
+                self.invalidate_waveform();
                 was_audio
             }
-            Ok(None) => false,
+            Ok(None) => {
+                if self.audio_active {
+                    self.drain_waveform();
+                }
+                false
+            }
+        }
+    }
+
+    pub fn take_position_changed(&mut self) -> bool {
+        std::mem::replace(&mut self.pos_changed, false)
+    }
+
+    pub fn active_voice(&self) -> Option<VoiceState> {
+        if self.is_playing_audio() {
+            self.voice
+        } else {
+            None
         }
     }
 
     pub fn stop(&mut self) {
+        self.invalidate_waveform();
+        #[cfg(unix)]
+        if let Some(session) = self.audio_session.take() {
+            session.stop();
+        }
         if let Some(mut child) = self.child.take() {
             if let Ok(None) = child.try_wait() {
                 let _ = child.kill();
@@ -983,34 +1239,141 @@ impl MediaPlayer {
             let _ = child.wait();
         }
         self.audio_active = false;
+        self.voice = None;
+        self.pos_changed = false;
     }
 
     pub fn is_playing_audio(&self) -> bool {
+        #[cfg(unix)]
+        if self.audio_session.is_some() {
+            return self.audio_active;
+        }
         self.child.is_some() && self.audio_active
     }
 
     pub fn play(&mut self, entry: &ResolvedEntry, audio_only: bool) -> Result<(), &'static str> {
+        self.play_inner(entry, None, audio_only)
+    }
+
+    pub fn play_for(
+        &mut self,
+        entry: &ResolvedEntry,
+        msg_index: usize,
+        audio_only: bool,
+    ) -> Result<(), &'static str> {
+        self.play_inner(entry, Some(msg_index), audio_only)
+    }
+
+    fn play_inner(
+        &mut self,
+        entry: &ResolvedEntry,
+        msg_index: Option<usize>,
+        audio_only: bool,
+    ) -> Result<(), &'static str> {
+        if audio_only {
+            return self.play_audio_with(Path::new("mpv"), Path::new("ffmpeg"), entry, msg_index);
+        }
         self.stop();
         let target = entry.mpv_target().ok_or("missing media target")?;
-        let mut cmd = Command::new("mpv");
-        cmd.args([
-            "--no-config",
-            "--no-terminal",
-            "--load-scripts=no",
-            "--no-resume-playback",
-        ]);
-        if audio_only {
-            cmd.arg("--no-video");
-        }
-        cmd.arg("--")
+        let child = Command::new("mpv")
+            .args([
+                "--no-config",
+                "--no-terminal",
+                "--load-scripts=no",
+                "--no-resume-playback",
+                "--",
+            ])
             .arg(&target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = cmd.spawn().map_err(|_| "playback needs mpv")?;
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "playback needs mpv")?;
         self.child = Some(child);
-        self.audio_active = audio_only;
+        self.audio_active = false;
         Ok(())
+    }
+
+    fn play_audio_with(
+        &mut self,
+        mpv_bin: &Path,
+        ffmpeg_bin: &Path,
+        entry: &ResolvedEntry,
+        msg_index: Option<usize>,
+    ) -> Result<(), &'static str> {
+        self.stop();
+        let target = entry.mpv_target().ok_or("missing media target")?;
+
+        #[cfg(unix)]
+        {
+            let session = crate::song::unix_ipc::Session::spawn(mpv_bin, Path::new(&target))
+                .map_err(|_| "playback needs mpv")?;
+            self.audio_session = Some(session);
+        }
+
+        #[cfg(not(unix))]
+        {
+            let child = Command::new(mpv_bin)
+                .args([
+                    "--no-config",
+                    "--no-terminal",
+                    "--load-scripts=no",
+                    "--no-resume-playback",
+                    "--no-video",
+                    "--",
+                ])
+                .arg(&target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| "playback needs mpv")?;
+            self.child = Some(child);
+        }
+
+        self.audio_active = true;
+        if let Some(idx) = msg_index {
+            self.voice = Some(VoiceState {
+                msg_index: idx,
+                pos: 0.0,
+                duration: 0.0,
+                peaks: EVEN_BARS,
+            });
+            self.pos_changed = true;
+            self.spawn_waveform(ffmpeg_bin, entry);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    fn replace_audio_stream_for_test(
+        &mut self,
+        stream: std::os::unix::net::UnixStream,
+        msg_index: usize,
+    ) {
+        self.stop();
+        self.invalidate_waveform();
+        self.audio_session = Some(crate::song::unix_ipc::Session::from_stream(stream).unwrap());
+        self.audio_active = true;
+        self.voice = Some(VoiceState {
+            msg_index,
+            pos: 0.0,
+            duration: 0.0,
+            peaks: EVEN_BARS,
+        });
+        self.pos_changed = false;
+    }
+
+    #[cfg(test)]
+    fn push_waveform_for_test(&self, generation: u64, peaks: [f32; WAVEFORM_BARS]) {
+        if let Ok(mut slot) = self.wave_slot.lock() {
+            *slot = Some(WaveformResult { generation, peaks });
+        }
+    }
+
+    #[cfg(test)]
+    fn current_wave_gen(&self) -> u64 {
+        self.wave_gen.load(Ordering::Acquire)
     }
 }
 
@@ -1600,6 +1963,186 @@ mod tests {
         let entry = src.resolve("clip.mp4").unwrap();
         let poster = load_video_poster(&entry).expect("ffmpeg poster frame");
         assert!(poster.width() == 64 && poster.height() == 64);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reduce_peaks_handles_empty_silence_and_ramp() {
+        assert_eq!(reduce_peaks(&[], WAVEFORM_BARS), EVEN_BARS);
+        assert_eq!(reduce_peaks(&[0; 120], WAVEFORM_BARS), EVEN_BARS);
+        assert_eq!(reduce_peaks(&[100, -200], 0), EVEN_BARS);
+
+        // Linear ramp across 30 buckets: negative values use abs, peak bucket is 1.0.
+        let mut samples = Vec::new();
+        for b in 0..WAVEFORM_BARS {
+            let amp = ((b + 1) * 1000) as i16;
+            let sign = if b % 2 == 0 { 1 } else { -1 };
+            samples.push(sign * amp);
+            samples.push(0);
+        }
+        let peaks = reduce_peaks(&samples, WAVEFORM_BARS);
+        assert!((peaks[0] - (1.0 / 30.0)).abs() < 1e-4);
+        assert!((peaks[14] - 0.5).abs() < 1e-4);
+        assert!((peaks[29] - 1.0).abs() < 1e-4);
+
+        // i16::MIN must not overflow.
+        let min_peaks = reduce_peaks(&[i16::MIN, 0, 16384], 2);
+        assert!((min_peaks[0] - 1.0).abs() < 1e-4);
+        assert!((min_peaks[1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn missing_mpv_returns_exact_error_message() {
+        let mut player = MediaPlayer::new();
+        let entry = ResolvedEntry::File {
+            path: PathBuf::from("/tmp/tau-missing-audio.opus"),
+            size: 12,
+        };
+        let err = player
+            .play_audio_with(
+                std::path::Path::new("/nonexistent/tau-no-such-mpv"),
+                std::path::Path::new("/nonexistent/tau-no-such-ffmpeg"),
+                &entry,
+                Some(7),
+            )
+            .unwrap_err();
+        assert_eq!(err, "playback needs mpv");
+        assert!(!player.is_playing_audio());
+        assert!(player.active_voice().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ipc_updates_voice_position_and_clears_on_exit() {
+        let (player_end, mut mpv_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut player = MediaPlayer::new();
+        player.replace_audio_stream_for_test(player_end, 42);
+        assert!(player.is_playing_audio());
+        assert_eq!(player.active_voice().unwrap().msg_index, 42);
+        assert_eq!(player.active_voice().unwrap().peaks, EVEN_BARS);
+        assert!(!player.take_position_changed());
+
+        mpv_end
+            .write_all(
+                b"{\"event\":\"property-change\",\"name\":\"duration\",\"data\":12.5}\n\
+                  {\"event\":\"property-change\",\"name\":\"time-pos\",\"data\":3.25}\n",
+            )
+            .unwrap();
+        assert!(!player.poll());
+        assert!(player.take_position_changed());
+        assert!(!player.take_position_changed());
+        let voice = player.active_voice().unwrap();
+        assert!((voice.duration - 12.5).abs() < 1e-9);
+        assert!((voice.pos - 3.25).abs() < 1e-9);
+
+        // Dropping peer ends audio session: poll() returns true and clears active_voice().
+        drop(mpv_end);
+        assert!(player.poll());
+        assert!(!player.is_playing_audio());
+        assert!(player.active_voice().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_waveform_result_is_discarded_after_generation_change() {
+        let (player_end, _mpv_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut player = MediaPlayer::new();
+        player.replace_audio_stream_for_test(player_end, 5);
+        let stale_gen = player.current_wave_gen();
+
+        // Simulate a newer note starting on the same player instance.
+        let (player_end_2, _mpv_end_2) = std::os::unix::net::UnixStream::pair().unwrap();
+        player.replace_audio_stream_for_test(player_end_2, 6);
+        let current_gen = player.current_wave_gen();
+        assert_ne!(stale_gen, current_gen);
+
+        let fake_peaks = [0.9; WAVEFORM_BARS];
+        player.push_waveform_for_test(stale_gen, fake_peaks);
+        assert!(!player.poll());
+        assert_eq!(player.active_voice().unwrap().peaks, EVEN_BARS);
+        assert!(!player.take_position_changed());
+
+        let good_peaks = [0.25; WAVEFORM_BARS];
+        player.push_waveform_for_test(current_gen, good_peaks);
+        assert!(!player.poll());
+        assert_eq!(player.active_voice().unwrap().peaks, good_peaks);
+        assert!(player.take_position_changed());
+    }
+
+    #[test]
+    fn missing_ffmpeg_returns_even_bars() {
+        let entry = ResolvedEntry::File {
+            path: PathBuf::from("/tmp/tau-missing-voice.opus"),
+            size: 16,
+        };
+        let peaks = extract_waveform_with(
+            std::path::Path::new("/nonexistent/tau-no-such-ffmpeg"),
+            &entry,
+        );
+        assert_eq!(peaks, EVEN_BARS);
+    }
+
+    #[test]
+    fn ffmpeg_extracts_waveform_from_file_and_deflated_zip() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("tau_test_ffmpeg_waveform");
+        let _ = std::fs::create_dir_all(&tmp);
+        let wav = tmp.join("tone.wav");
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.4",
+                "-ac",
+                "1",
+                "-ar",
+                "8000",
+            ])
+            .arg(&wav)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        // Folder file extraction.
+        let file_entry = ResolvedEntry::File {
+            path: wav.clone(),
+            size: std::fs::metadata(&wav).unwrap().len(),
+        };
+        let file_peaks = extract_waveform_with(std::path::Path::new("ffmpeg"), &file_entry);
+        assert_ne!(file_peaks, EVEN_BARS);
+        assert!(file_peaks.iter().any(|&p| p > 0.5));
+        assert!(file_peaks.iter().all(|&p| (0.0..=1.0).contains(&p)));
+
+        // Deflated zip entry extraction (piped stdin, no temp files).
+        let wav_bytes = std::fs::read(&wav).unwrap();
+        let zip_path = tmp.join("deflated_voice.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("_chat.txt", opts).unwrap();
+            zw.write_all(b"10/03/2024, 12:00 - A: tone.wav (file attached)\n")
+                .unwrap();
+            zw.start_file("tone.wav", opts).unwrap();
+            zw.write_all(&wav_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let (_, _, src) = crate::import::load_with_media(&zip_path, None).unwrap();
+        let zip_entry = src.resolve("tone.wav").unwrap();
+        let zip_peaks = extract_waveform_with(std::path::Path::new("ffmpeg"), &zip_entry);
+        assert_ne!(zip_peaks, EVEN_BARS);
+        assert!(zip_peaks.iter().any(|&p| p > 0.5));
+        assert!(zip_peaks.iter().all(|&p| (0.0..=1.0).contains(&p)));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

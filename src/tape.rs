@@ -16,18 +16,18 @@ const WINDOW: Rect = Rect::new(9, 4, 38, 5);
 const STEPS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 /// A grid of braille dots, two across and four down in every cell.
-struct Dots {
+pub(crate) struct Dots {
     rect: Rect,
     cells: Vec<u8>,
 }
 
 impl Dots {
-    fn new(rect: Rect) -> Dots {
+    pub(crate) fn new(rect: Rect) -> Dots {
         let cells = vec![0; usize::from(rect.width) * usize::from(rect.height)];
         Dots { rect, cells }
     }
 
-    fn set(&mut self, x: f32, y: f32) {
+    pub(crate) fn set(&mut self, x: f32, y: f32) {
         const BITS: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
         let (x, y) = (x.round(), y.round());
         let (w, h) = (usize::from(self.rect.width), usize::from(self.rect.height));
@@ -37,29 +37,55 @@ impl Dots {
         }
     }
 
-    fn circle(&mut self, (x, y): (f32, f32), radius: f32) {
+    pub(crate) fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let n = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as usize;
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            self.set(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+        }
+    }
+
+    pub(crate) fn circle(&mut self, (x, y): (f32, f32), radius: f32) {
         for i in 0..72 {
             let (sin, cos) = (i as f32 * std::f32::consts::TAU / 72.0).sin_cos();
             self.set(x + radius * cos, y + radius * sin);
         }
     }
 
-    fn draw(&self, buf: &mut Buffer, style: Style) {
+    pub(crate) fn draw(&self, buf: &mut Buffer, style: Style) {
+        self.paint(buf, style, false);
+    }
+
+    pub(crate) fn draw_blank(&self, buf: &mut Buffer, style: Style) {
+        self.paint(buf, style, true);
+    }
+
+    fn paint(&self, buf: &mut Buffer, style: Style, only_blank: bool) {
         for (i, &bits) in self
             .cells
             .iter()
             .enumerate()
             .filter(|(_, bits)| **bits != 0)
         {
-            let (x, y) = (i as u16 % self.rect.width, i as u16 / self.rect.width);
-            let dots = char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ');
-            put(
-                buf,
-                self.rect.x + x,
-                self.rect.y + y,
-                dots.encode_utf8(&mut [0; 4]),
-                style,
+            let (x, y) = (
+                self.rect.x + i as u16 % self.rect.width,
+                self.rect.y + i as u16 / self.rect.width,
             );
+            if only_blank {
+                let prev_wide = x > buf.area.x
+                    && buf
+                        .cell((x - 1, y))
+                        .is_some_and(|c| unicode_width::UnicodeWidthStr::width(c.symbol()) >= 2);
+                let is_blank = !prev_wide
+                    && buf.cell((x, y)).is_some_and(|c| {
+                        c.symbol() == " " && c.diff_option != ratatui::buffer::CellDiffOption::Skip
+                    });
+                if !is_blank {
+                    continue;
+                }
+            }
+            let dots = char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ');
+            put(buf, x, y, dots.encode_utf8(&mut [0; 4]), style);
         }
     }
 }

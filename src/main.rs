@@ -18,6 +18,7 @@ use ratatui::crossterm::execute;
 
 use scrollback::app::{Action, App};
 use scrollback::backdrop::Backdrop;
+use scrollback::dial::{self, Dial, Target};
 use scrollback::media::{self, MediaEngine, MediaPlayer, MediaSource};
 use scrollback::model::Chat;
 use scrollback::onboard::{self, OpenAction, OpenScreen, SidesAction, SidesScreen};
@@ -275,15 +276,20 @@ enum Screen {
     Read,
 }
 
+type LoadResult = Result<(Vec<Chat>, Option<DateOrder>, String), String>;
+
 struct Session {
     app: App,
     screen: Screen,
+    dial: Dial,
     /// Chats that are loaded but whose sides haven't been set yet.
     waiting: VecDeque<Chat>,
     /// Where the chats of the current batch start in `app.chats`.
     first_new: usize,
     last_sender: Option<String>,
     dates: Option<DateOrder>,
+    /// True when the current `Screen::Sides` is setting up a newly loaded chat (not editing an existing one).
+    setting_up_new_chat: bool,
 }
 
 impl Session {
@@ -291,17 +297,23 @@ impl Session {
         Self {
             app: App::new(Vec::new()),
             screen: Screen::Open(OpenScreen::with_recent(onboard::load_recent())),
+            dial: Dial::opening(),
             waiting: VecDeque::new(),
             first_new: 0,
             last_sender: None,
             dates,
+            setting_up_new_chat: false,
         }
     }
 
     fn add(&mut self, chats: Vec<Chat>, guessed: Option<DateOrder>) {
+        if matches!(self.dial.phase, dial::Phase::FoldBack { .. }) {
+            self.dial.enter_idle();
+        }
         self.first_new = self.app.chats.len();
         self.waiting = chats.into();
         self.app.notice = guessed.map(date_order_notice);
+        self.setting_up_new_chat = !self.waiting.is_empty();
         self.next_waiting();
     }
 
@@ -322,25 +334,50 @@ impl Session {
             chat.me = Some(0);
         }
         self.app.chats.append(&mut chats);
+        self.setting_up_new_chat = false;
         self.next_waiting();
     }
 
+    fn add_demo_with_dial(&mut self) {
+        let mut chats = scrollback::sample::sample();
+        self.first_new = self.app.chats.len();
+        for chat in &mut chats {
+            chat.me = Some(0);
+        }
+        let summary = dial::chat_summary(&chats);
+        self.app.chats.append(&mut chats);
+        self.setting_up_new_chat = false;
+        self.next_waiting();
+        self.dial.start_drop(Target::Read, Some(summary));
+    }
+
+    fn apply_loaded(&mut self, chats: Vec<Chat>, guessed: Option<DateOrder>, skipped: String) {
+        let summary = dial::chat_summary(&chats);
+        self.add(chats, guessed);
+        if !skipped.is_empty() {
+            self.app.notice = Some(format!("skipped {}", skipped.trim().replace('\n', ", ")));
+        }
+        let _ = self.dial.set_loaded(summary.0, summary.1);
+    }
+
+    fn fail_load(&mut self, error: String) {
+        let mut open = OpenScreen::with_recent(onboard::load_recent());
+        open.error = Some(error.trim().to_string());
+        self.screen = Screen::Open(open);
+        self.dial.start_foldback();
+    }
+
+    #[cfg(test)]
     fn load(&mut self, paths: &[PathBuf]) {
         let mut errors = Vec::new();
         match load_chats(paths, self.dates, &mut errors) {
             Ok((chats, guessed)) => {
-                self.add(chats, guessed);
-                if !errors.is_empty() {
-                    let skipped = String::from_utf8_lossy(&errors);
-                    self.app.notice =
-                        Some(format!("skipped {}", skipped.trim().replace('\n', ", ")));
-                }
+                let skipped = String::from_utf8_lossy(&errors).into_owned();
+                self.apply_loaded(chats, guessed, skipped);
             }
             Err(_) => {
-                let text = String::from_utf8_lossy(&errors);
-                let mut open = OpenScreen::with_recent(onboard::load_recent());
-                open.error = Some(text.trim().to_string());
-                self.screen = Screen::Open(open);
+                let text = String::from_utf8_lossy(&errors).into_owned();
+                self.fail_load(text);
             }
         }
     }
@@ -352,9 +389,12 @@ impl Session {
             self.app.select_chat(self.first_new);
         }
         self.waiting.clear();
+        self.setting_up_new_chat = false;
         self.screen = if self.app.chats.is_empty() {
+            self.dial.enter_waiting();
             Screen::Open(OpenScreen::with_recent(onboard::load_recent()))
         } else {
+            self.dial.enter_idle();
             Screen::Read
         };
     }
@@ -378,7 +418,12 @@ impl Session {
             }
         }
         if is_fresh {
+            let was_new_chat = self.setting_up_new_chat && self.waiting.is_empty();
             self.next_waiting();
+            if was_new_chat {
+                self.setting_up_new_chat = false;
+                self.dial.start_widen(Target::Read);
+            }
         } else {
             self.screen = Screen::Read;
         }
@@ -413,8 +458,52 @@ impl Session {
         player: &Player,
         media: &mut MediaEngine,
     ) {
+        if self.dial.is_widening() {
+            let area = frame.area();
+            match &mut self.screen {
+                Screen::Open(open) => {
+                    self.dial.draw_open(frame.buffer_mut(), area, open, theme);
+                }
+                Screen::Sides(sides) => {
+                    let chat = self.waiting.front();
+                    if let Some(chat) = chat.or_else(|| self.app.chats.get(self.app.chat)) {
+                        onboard::draw_sides(frame, sides, chat, theme);
+                    }
+                    self.dial.mask_widen(frame.buffer_mut(), area, theme);
+                }
+                Screen::Read => {
+                    let song = player.view(self.app.date.year());
+                    // Hide pending images during widening so no stale sixel pixels bleed through.
+                    scrollback::ui::draw_with_media(
+                        frame,
+                        &mut self.app,
+                        theme,
+                        song.as_ref(),
+                        None,
+                    );
+                    self.dial.mask_widen(frame.buffer_mut(), area, theme);
+                }
+            }
+            return;
+        }
+        if self.dial.is_transitioning() {
+            let area = frame.area();
+            let mut open = match &mut self.screen {
+                Screen::Open(open) => {
+                    self.dial.draw_open(frame.buffer_mut(), area, open, theme);
+                    return;
+                }
+                _ => OpenScreen::default(),
+            };
+            self.dial
+                .draw_open(frame.buffer_mut(), area, &mut open, theme);
+            return;
+        }
         match &mut self.screen {
-            Screen::Open(open) => onboard::draw_open(frame, open, theme),
+            Screen::Open(open) => {
+                let area = frame.area();
+                self.dial.draw_open(frame.buffer_mut(), area, open, theme);
+            }
             Screen::Sides(sides) => {
                 let chat = self.waiting.front();
                 if let Some(chat) = chat.or_else(|| self.app.chats.get(self.app.chat)) {
@@ -436,6 +525,44 @@ impl Session {
 
     /// Handles a key or a dropped file.
     fn handle(&mut self, event: Event) -> Step {
+        if let Event::Key(k) = &event
+            && k.kind != ratatui::crossterm::event::KeyEventKind::Release
+            && k.modifiers
+                .contains(ratatui::crossterm::event::KeyModifiers::CONTROL)
+            && matches!(
+                k.code,
+                ratatui::crossterm::event::KeyCode::Char('c')
+                    | ratatui::crossterm::event::KeyCode::Char('C')
+            )
+        {
+            return Step::Quit;
+        }
+        if matches!(event, Event::Resize(..)) {
+            self.app.on_resize();
+            return Step::Continue;
+        }
+        let user_input = matches!(
+            event,
+            Event::Key(ref k) if k.kind != ratatui::crossterm::event::KeyEventKind::Release
+        ) || matches!(event, Event::Paste(_) | Event::Mouse(_));
+        if user_input {
+            self.dial.wake();
+            // Any key, paste, or click during opening or foldback finishes it AND is still handled.
+            // Widening into Read also ends immediately so the user's key acts on the chat right away.
+            if self.dial.is_opening() {
+                self.dial.finish_opening();
+            } else if matches!(self.dial.phase, dial::Phase::FoldBack { .. }) {
+                self.dial.enter_waiting();
+            } else if self.dial.is_widening() && self.dial.widen_target() == Some(Target::Read) {
+                let _ = self.dial.skip();
+            } else if self.dial.is_transitioning() {
+                if matches!(event, Event::Key(_)) {
+                    let _ = self.dial.skip();
+                    return Step::Continue;
+                }
+                return Step::Continue;
+            }
+        }
         let open_action = match (&mut self.screen, event) {
             (Screen::Open(open), Event::Key(k)) => open.key(k),
             (Screen::Open(open), Event::Paste(text)) => open.paste(&text),
@@ -455,10 +582,12 @@ impl Session {
                     Action::Quit => return Step::Quit,
                     Action::ToggleSong => return Step::ToggleSong,
                     Action::Open => {
-                        self.screen = Screen::Open(OpenScreen::with_recent(onboard::load_recent()))
+                        self.dial.enter_waiting();
+                        self.screen = Screen::Open(OpenScreen::with_recent(onboard::load_recent()));
                     }
                     Action::Sides => {
                         if let Some(chat) = self.app.chats.get(self.app.chat) {
+                            self.setting_up_new_chat = false;
                             self.screen = Screen::Sides(SidesScreen::new(chat, None));
                         }
                     }
@@ -481,6 +610,7 @@ impl Session {
                 let action = open.paste(&text);
                 if matches!(action, OpenAction::Load(_)) {
                     self.app.wake();
+                    self.dial.enter_waiting();
                     self.screen = Screen::Open(open);
                 }
                 action
@@ -496,7 +626,7 @@ impl Session {
                 Step::Continue
             }
             OpenAction::Demo => {
-                self.add_demo();
+                self.add_demo_with_dial();
                 Step::Continue
             }
             OpenAction::Browse => {
@@ -544,11 +674,13 @@ fn run_loop(
     let mut last_frame = Instant::now();
     let mut song_year = None;
     let mut picker: Option<Receiver<Picked>> = None;
+    let mut loader: Option<Receiver<LoadResult>> = None;
     let mut mouse = false;
-    let mut prev_visual_state: Option<(bool, bool, bool, bool, usize, chrono::NaiveDate)> = None;
+    let mut prev_visual_state: Option<(bool, bool, bool, bool, bool, usize, chrono::NaiveDate)> =
+        None;
 
     loop {
-        let reading = matches!(session.screen, Screen::Read);
+        let reading = matches!(session.screen, Screen::Read) && !session.dial.is_transitioning();
         if reading && song_year != Some(session.app.date.year()) {
             let year = session.app.date.year();
             song_year = Some(year);
@@ -556,7 +688,8 @@ fn run_loop(
         }
 
         // Only the first screen takes clicks; elsewhere the mouse still selects text.
-        let wants_mouse = matches!(session.screen, Screen::Open(_));
+        let wants_mouse =
+            matches!(session.screen, Screen::Open(_)) && !session.dial.is_transitioning();
         if wants_mouse != mouse {
             mouse = wants_mouse;
             if mouse {
@@ -567,11 +700,12 @@ fn run_loop(
         }
 
         if dirty {
-            // Clear terminal when leaving/entering overlays, views, fullscreen, dream, or day
-            // while image protocol is active so foot leaves no stale sixel pixels.
+            // Clear terminal when leaving/entering overlays, views, fullscreen, dream, transition,
+            // or day while image protocol is active so foot leaves no stale sixel pixels.
             if media.enabled() {
                 let (dream, full, view, chat, date) = session.app.visual_state_key();
-                let state = (reading, dream, full, view, chat, date);
+                let trans = session.app.is_transitioning() || session.dial.is_widening();
+                let state = (reading, dream, full, view, trans, chat, date);
                 if prev_visual_state.is_some_and(|prev| prev != state) {
                     let _ = terminal.clear();
                 }
@@ -583,12 +717,19 @@ fn run_loop(
 
         session.app.playing = player.is_playing();
         session.app.media_audio_playing = media_player.is_playing_audio();
-        let pace = session.app.pace().filter(|_| reading);
+        let app_pace = session.app.pace().filter(|_| reading);
+        let dial_pace = session.dial.pace().filter(|_| !reading);
+        let pace = match (app_pace, dial_pace) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let base_poll = if let Some(pace) = pace {
             pace
         } else if media.has_pending() {
             MEDIA_POLL
-        } else if picker.is_some() {
+        } else if picker.is_some() || loader.is_some() {
             PICKER_POLL
         } else if player.is_playing() || media_player.is_playing_audio() {
             PLAYING_POLL
@@ -620,6 +761,25 @@ fn run_loop(
                 step = session.picked(picked);
             }
         }
+        if let Some(rx) = &loader {
+            let res = match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("failed to read the chat".into())),
+            };
+            if let Some(res) = res {
+                loader = None;
+                dirty = true;
+                match res {
+                    Ok((chats, guessed, skipped)) => {
+                        session.apply_loaded(chats, guessed, skipped);
+                    }
+                    Err(err_text) => {
+                        session.fail_load(err_text);
+                    }
+                }
+            }
+        }
         match step {
             Step::Continue => {}
             Step::Quit => break,
@@ -638,8 +798,11 @@ fn run_loop(
                 });
                 match entry {
                     Some(entry) => {
-                        if let Err(err) = media_player.play(&entry, audio_only) {
+                        if let Err(err) = media_player.play_for(&entry, msg_index, audio_only) {
                             session.app.notice = Some(err.into());
+                            session.app.voice = None;
+                        } else {
+                            session.app.voice = media_player.active_voice();
                         }
                     }
                     None => session.app.notice = Some("not in this export".into()),
@@ -649,6 +812,7 @@ fn run_loop(
             Step::StopMediaAudio => {
                 media_player.stop();
                 session.app.media_audio_playing = false;
+                session.app.voice = None;
                 dirty = true;
             }
             Step::Browse => {
@@ -657,14 +821,37 @@ fn run_loop(
                 }
             }
             Step::Load(paths) => {
-                // Big exports take a moment, so say so before reading.
-                terminal.draw(|f| session.draw(f, theme_source.current(), player, media))?;
-                session.load(&paths);
+                // Ignore a second load while one is already running.
+                if loader.is_none() {
+                    let dates = session.dates;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let mut errors = Vec::new();
+                        let res = match load_chats(&paths, dates, &mut errors) {
+                            Ok((chats, guessed)) => Ok((
+                                chats,
+                                guessed,
+                                String::from_utf8_lossy(&errors).into_owned(),
+                            )),
+                            Err(_) => Err(String::from_utf8_lossy(&errors).into_owned()),
+                        };
+                        let _ = tx.send(res);
+                    });
+                    loader = Some(rx);
+                    session.dial.start_drop(Target::Sides, None);
+                    dirty = true;
+                }
             }
         }
         if pace.is_some() {
-            session.app.tick(last_frame.elapsed());
+            let elapsed = last_frame.elapsed();
             last_frame = Instant::now();
+            if dial_pace.is_some() {
+                session.dial.tick(elapsed);
+            }
+            if app_pace.is_some() {
+                session.app.tick(elapsed);
+            }
             dirty = true;
         }
 
@@ -673,6 +860,10 @@ fn run_loop(
         }
         if media_player.poll() {
             session.app.media_audio_playing = false;
+            session.app.voice = None;
+            dirty = true;
+        } else if media_player.take_position_changed() {
+            session.app.voice = media_player.active_voice();
             dirty = true;
         }
         if player.tick() {
@@ -682,6 +873,9 @@ fn run_loop(
         if last_theme_check.elapsed() >= THEME_CHECK_INTERVAL {
             last_theme_check = Instant::now();
             if reading && session.app.second() {
+                dirty = true;
+            }
+            if !reading && session.dial.second() {
                 dirty = true;
             }
             if theme_source.refresh() {
@@ -730,10 +924,12 @@ fn run() -> anyhow::Result<()> {
             let mut session = Session::new(config.dates);
             if config.demo {
                 session.add_demo();
+                session.dial.enter_idle();
             } else if !config.files.is_empty() {
                 let (chats, guessed) =
                     load_chats(&config.files, config.dates, &mut io::stderr().lock())?;
                 session.add(chats, guessed);
+                session.dial.enter_idle();
             }
             if !io::stdout().is_terminal() {
                 bail!("tau needs a terminal to run in, see tau --help");
@@ -1058,5 +1254,66 @@ mod tests {
         assert_eq!(chats.len(), 1);
         assert_eq!(guessed, None);
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn opening_ends_on_input_and_preserves_key_and_paste() {
+        let mut s = Session::new(None);
+        assert!(s.dial.is_opening());
+        s.dial.tick(Duration::from_millis(500));
+        let step = s.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(step, Step::Continue);
+        assert!(s.dial.is_waiting());
+        assert!(matches!(&s.screen, Screen::Open(o) if o.input == "a"));
+
+        let mut s2 = Session::new(None);
+        assert!(s2.dial.is_opening());
+        let step = s2.handle(Event::Paste("Cargo.toml".into()));
+        assert_eq!(step, Step::Load(vec![PathBuf::from("Cargo.toml")]));
+        assert!(s2.dial.is_waiting());
+    }
+
+    #[test]
+    fn open_from_read_skips_opening_and_sides_finish_widens_only() {
+        let mut s = Session::new(None);
+        s.add_demo();
+        s.dial.enter_idle();
+        assert!(matches!(s.screen, Screen::Read));
+
+        assert_eq!(
+            s.handle(Event::Key(KeyEvent::new(
+                KeyCode::Char('o'),
+                KeyModifiers::NONE
+            ))),
+            Step::Continue
+        );
+        assert!(matches!(s.screen, Screen::Open(_)));
+        assert!(s.dial.is_waiting());
+
+        let demo = scrollback::sample::sample();
+        s.dial.start_drop(Target::Sides, None);
+        s.apply_loaded(demo, None, String::new());
+        assert!(matches!(s.screen, Screen::Sides(_)));
+        while !s.waiting.is_empty() {
+            s.finish_sides();
+        }
+        assert!(matches!(s.screen, Screen::Read));
+        assert!(s.dial.is_widening());
+        assert_eq!(s.dial.widen_target(), Some(Target::Read));
+    }
+
+    #[test]
+    fn load_failure_folds_back_with_error_text() {
+        let mut s = Session::new(None);
+        s.dial.start_drop(Target::Sides, None);
+        s.fail_load("bad.txt: corrupt archive\n".into());
+        assert!(matches!(
+            &s.screen,
+            Screen::Open(o) if o.error.as_deref() == Some("bad.txt: corrupt archive")
+        ));
+        assert!(matches!(s.dial.phase, dial::Phase::FoldBack { .. }));
     }
 }

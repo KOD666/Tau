@@ -37,7 +37,7 @@ Or build without installing:
 
 - **`pdftotext`** (part of [poppler](https://poppler.freedesktop.org/)) — needed only to open chats saved as PDF.
 - **`mpv`** (Unix only) — needed for `--songs DIR` and to play videos or voice messages from the chat or media wall (`Enter`). Without it, `tau` still runs and notes that playback needs `mpv`.
-- **`ffmpeg`** (optional) — used to pull a poster frame from stored video entries and folder videos (piped, no temp files). Without it, videos show a `▶ Video` card.
+- **`ffmpeg`** (optional) — used to pull a poster frame from stored video entries and folder videos, and to extract voice-note waveform peaks (mono 8 kHz s16le piped in memory, no temp files). Without it, videos show a `▶ Video` card and playing voice notes show even bars.
 - **Image-capable terminal** (e.g. `foot` with sixel, kitty, iTerm2) — shows photos, video posters and stickers inline and in the media wall. Otherwise (or when piped), `tau` shows text placeholders.
 - **Truecolor terminal** (`COLORTERM=truecolor` or `24bit`) — enables live Caelestia dynamic theming. Otherwise `tau` uses standard 16-color terminal colors.
 
@@ -60,9 +60,15 @@ Export **Include media** to see photos, video posters, stickers, voice messages 
 
 Run `tau` on its own and it walks you through:
 
-1. **Drop your chat** onto the window, click the box (or press `Ctrl-o`) to pick it in your file explorer, type its path and press `Enter`, or press `Tab` to reopen a recently opened chat (`↑↓` chooses). With no recent chats, `Tab` opens the demo (`Ctrl-d` otherwise).
-2. **Set the sides.** The receiver's messages stay on the left, the sender's on the right. `↑↓` swaps them (or picks the sender in a group), `←→` moves between the two names, and typing renames.
-3. **Read.** The card shows the date and time of the message you're on, and rolls to the new time as you scroll.
+1. **Drop your chat** onto the window, click the box (or press `Ctrl-o`) to pick it in your file explorer, type its path and press `Enter`, or press `Tab` to reopen a recently opened chat (`↑↓` chooses). With no recent chats, `Tab` opens the demo (`Ctrl-d` otherwise). On first launch without files or `--demo`, a short "One full turn" intro sweeps a braille dial into the `τ` logo, then a subtle highlight circles the logo while waiting (pausing after 60 s idle). Dropping or opening a chat unfolds the logo into a loading dial with the chat's real years and message total while reading in the background, then widens into the next screen. Any key, paste, or click skips ahead immediately.
+2. **Set the sides.** The receiver's messages stay on the left, the sender's on the right. `↑↓` swaps them (or picks the sender in a group), `←→` moves between the two names, and typing renames. Finishing a new chat widens the circle into the conversation.
+3. **Read.** The card shows the date and time of the message you're on, and rolls to the new time as you scroll. Six motions bring the chat to life (press any key to end a transition immediately; rapid held keys skip animations; resize cancels them):
+   - **Days slide past** — moving to another day slides old rows out and new rows in, staggered by row (mirrored going back).
+   - **The long silence** — moving forward across a gap of 3+ days flattens a heartbeat line and counts the silent days while the clock blanks and the pet turns into a ghost.
+   - **Time jump** — jumping more than 31 days spins a braille dial through the passing months and years while the clock spins to the target time.
+   - **New year** — opening a year's first message day sets off fireworks on blank cells with big year digits and `"here we go again"` (omitted on the chat's first year).
+   - **Deleted messages burn** — when a deleted notice reaches the clock, it drifts up as embers once per day visit and stays `⊘ gone` until you leave the day (display only; stats and row counts are unchanged).
+   - **Voice notes speak** — while playing via `mpv` (Unix unnamed IPC), the label line swaps in place for a pause mark, up to 30 waveform bars (`ffmpeg` peaks, or even bars without `ffmpeg`) colored up to the playhead, and elapsed time. `Esc` or end restores the label.
 
 Chats can be `.zip`, `.txt`, `.md` or `.pdf`, as long as each message starts with a date and time in WhatsApp's style, such as `18/07/2022, 17:16 - Name: message`.
 

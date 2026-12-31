@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -8,8 +8,9 @@ use crate::backdrop::Backdrop;
 use crate::command::{self, Palette};
 use crate::dream::{self, Dream};
 use crate::fun::Moment;
-use crate::media::{self, MediaFilter, MediaKind, MediaSource};
+use crate::media::{self, MediaFilter, MediaKind, MediaSource, VoiceState};
 use crate::model::Chat;
+use crate::motion::{self, ClockOverride, Motion, Snapshot, Transition, TriggerKind};
 use crate::parse::{Kind, Message};
 use crate::pet::{self, Mood};
 use crate::views::{self, Outcome, View};
@@ -163,6 +164,13 @@ pub struct App {
     clock_target: Option<f64>,
     clock_shown: Option<f64>,
     wrap_cache: Option<WrapCache>,
+    pub(crate) motion: Motion,
+    /// Snapshot of the message area from the last reading frame (for transitions).
+    pub(crate) last_snapshot: Option<Snapshot>,
+    /// Active playing voice note state synced from `MediaPlayer`.
+    pub voice: Option<VoiceState>,
+    /// Running animation phase for the voice bar head ripple.
+    pub(crate) motion_phase: f32,
 }
 
 fn fallback_date() -> NaiveDate {
@@ -420,6 +428,10 @@ impl App {
             clock_target: None,
             clock_shown: None,
             wrap_cache: None,
+            motion: Motion::default(),
+            last_snapshot: None,
+            voice: None,
+            motion_phase: 0.0,
         }
     }
 
@@ -427,7 +439,93 @@ impl App {
         if k.kind == KeyEventKind::Release {
             return Action::None;
         }
+        // Input always wins: finish any running transition before handling the key.
+        if self.motion.is_transitioning() {
+            self.motion.transition = None;
+            self.motion.new_year = None;
+        }
+        let before = (self.chat, self.date);
+        let from_min = self.clock_minutes().unwrap_or(720.0) as f32;
+        let action = self.key_inner(k);
+        self.after_key_transition(before, from_min, Instant::now());
+        action
+    }
 
+    fn after_key_transition(&mut self, before: (usize, NaiveDate), from_min: f32, now: Instant) {
+        if self.chat != before.0 {
+            self.motion.cancel_all();
+            self.last_snapshot = None;
+            return;
+        }
+        if self.date == before.1 {
+            return;
+        }
+        self.motion.leave_day();
+        let rapid = self.motion.last_day_change.is_some_and(|prev| {
+            now.duration_since(prev) < Duration::from_millis(motion::RAPID_KEY_MS)
+        });
+        self.motion.last_day_change = Some(now);
+        let plain_reading =
+            self.view.is_none() && self.dream.is_none() && self.fullscreen_media.is_none();
+        if rapid || !plain_reading {
+            self.motion.new_year = None;
+            return;
+        }
+        let Some(chat) = self.chats.get(self.chat) else {
+            return;
+        };
+        let Some(from) = self.last_snapshot.clone() else {
+            return;
+        };
+        let new_day = chat.day(self.date);
+        let new_has_msgs = !new_day.is_empty();
+        let prev_msg_day = chat.prev_day(self.date);
+        let dir = if self.date >= before.1 { 1 } else { -1 };
+        let to_min = new_day.first().map_or(from_min, |m| {
+            m.at.time().num_seconds_from_midnight() as f32 / 60.0
+        });
+        let transition =
+            match motion::classify_day_change(before.1, self.date, new_has_msgs, prev_msg_day) {
+                TriggerKind::Silence(days) => Transition::Silence {
+                    from,
+                    days,
+                    age: 0.0,
+                },
+                TriggerKind::TimeJump => Transition::TimeJump {
+                    from,
+                    from_ym: (before.1.year(), before.1.month()),
+                    to_ym: (self.date.year(), self.date.month()),
+                    from_min,
+                    to_min,
+                    dir,
+                    age: 0.0,
+                },
+                TriggerKind::DaySlide => Transition::DaySlide {
+                    from,
+                    dir,
+                    age: 0.0,
+                },
+            };
+        self.motion.transition = Some(transition);
+        if new_has_msgs && prev_msg_day.is_none_or(|p| p.year() < self.date.year()) {
+            let first_year = chat
+                .years()
+                .first()
+                .is_some_and(|&(y, _)| y == self.date.year());
+            self.motion.queue_new_year(self.date.year(), first_year);
+        }
+    }
+
+    pub fn on_resize(&mut self) {
+        self.motion.cancel_all();
+        self.last_snapshot = None;
+    }
+
+    pub fn is_transitioning(&self) -> bool {
+        self.motion.is_transitioning()
+    }
+
+    fn key_inner(&mut self, k: KeyEvent) -> Action {
         self.notice = None;
         self.idle = 0;
 
@@ -1159,7 +1257,8 @@ impl App {
             return dream.moving().then_some(LIVELY);
         }
         let turning = self.view.is_some_and(|v| v.turns());
-        if self.animating() {
+        let plain_reading = self.view.is_none() && self.fullscreen_media.is_none();
+        if self.animating() || (plain_reading && (self.motion.active() || self.voice.is_some())) {
             Some(SMOOTH)
         } else if (awake && self.mood_age < pet::LIVELY)
             || (turning && self.idle < STILL_AFTER)
@@ -1182,11 +1281,25 @@ impl App {
         if let Some(dream) = &mut self.dream {
             dream.age += elapsed.as_secs_f32();
         }
-        self.view_age += elapsed.as_secs_f32();
-        self.mood_age += elapsed.as_secs_f32();
+        let dt = elapsed.as_secs_f32();
+        self.view_age += dt;
+        self.mood_age += dt;
+        if self.view.is_none() && self.dream.is_none() && self.fullscreen_media.is_none() {
+            self.motion.tick(dt);
+            if self.voice.is_some() {
+                self.motion_phase += dt;
+            }
+        }
         let (Some(target), Some(shown)) = (self.clock_target, self.clock_shown) else {
             return;
         };
+        if matches!(
+            self.motion.clock_override(),
+            Some(ClockOverride::Minutes(_))
+        ) {
+            self.clock_shown = Some(target);
+            return;
+        }
         let gap = (target - shown + 720.0).rem_euclid(1440.0) - 720.0;
         let step = gap * (1.0 - (-elapsed.as_secs_f64() / CLOCK_EASE_SECS).exp());
         self.clock_shown = Some(if (gap - step).abs() < 1.0 {
@@ -1814,5 +1927,123 @@ mod tests {
         assert!(app.pace().is_some() && app.second());
         app.key(key(KeyCode::Char('p')));
         assert!(app.pace().is_none() && !app.second());
+    }
+
+    #[test]
+    fn day_change_triggers_silence_slide_jump_and_new_year() {
+        let chat = make_chat(
+            "GapChat",
+            &["A", "B"],
+            vec![
+                msg((2024, 3, 11), (10, 0), 0, "before gap", Kind::Text),
+                msg((2024, 3, 20), (10, 0), 1, "after 9 day gap", Kind::Text),
+                msg((2024, 3, 21), (10, 0), 0, "next day", Kind::Text),
+                msg((2025, 1, 1), (0, 0), 0, "happy new year", Kind::Text),
+            ],
+        );
+        let mut app = App::new(vec![chat]);
+        app.date = d(2024, 3, 11);
+        app.focus = Column::Days;
+        app.last_snapshot = Some(motion::copy_rect(
+            &ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 10)),
+            ratatui::layout::Rect::new(0, 0, 40, 10),
+        ));
+
+        // 9-day gap forward -> Silence(9)
+        app.date = d(2024, 3, 11);
+        app.after_key_transition((0, d(2024, 3, 11)), 600.0, Instant::now());
+        let t0 = Instant::now();
+        app.motion.last_day_change = None;
+        app.date = d(2024, 3, 20);
+        app.after_key_transition((0, d(2024, 3, 11)), 600.0, t0);
+        assert!(matches!(
+            app.motion.transition,
+            Some(Transition::Silence { days: 9, .. })
+        ));
+        assert!(app.motion.new_year.is_none());
+
+        // Going back over the 9-day gap -> DaySlide dir=-1
+        app.motion.transition = None;
+        app.motion.last_day_change = None;
+        app.date = d(2024, 3, 11);
+        app.after_key_transition((0, d(2024, 3, 20)), 600.0, t0);
+        assert!(matches!(
+            app.motion.transition,
+            Some(Transition::DaySlide { dir: -1, .. })
+        ));
+
+        // Jump >31 days into 2025-01-01 (first message day of a non-first year) -> TimeJump + NewYear
+        app.motion.transition = None;
+        app.motion.last_day_change = None;
+        app.date = d(2025, 1, 1);
+        app.after_key_transition((0, d(2024, 3, 20)), 600.0, t0);
+        assert!(matches!(
+            app.motion.transition,
+            Some(Transition::TimeJump { dir: 1, .. })
+        ));
+        assert!(matches!(
+            app.motion.new_year,
+            Some(motion::NewYear {
+                year: 2025,
+                first_year: false,
+                queued: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn second_key_mid_transition_cancels_and_rapid_keys_skip() {
+        let mut app = App::new(fixture_chats());
+        app.focus = Column::Days;
+        app.date = d(2022, 8, 12);
+        app.last_snapshot = Some(motion::copy_rect(
+            &ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 40, 10)),
+            ratatui::layout::Rect::new(0, 0, 40, 10),
+        ));
+
+        app.key(key(KeyCode::Down)); // 2022-08-13 -> triggers DaySlide
+        assert_eq!(app.date, d(2022, 8, 13));
+        assert!(app.is_transitioning());
+
+        // Second key immediately (<250ms): ends transition AND moves to 2022-08-14 without starting new backlog.
+        app.key(key(KeyCode::Down));
+        assert_eq!(app.date, d(2022, 8, 14));
+        assert!(!app.is_transitioning());
+
+        // Once settled, pace returns None.
+        app.tick(Duration::from_secs(10));
+        assert_eq!(app.pace(), None);
+    }
+
+    #[test]
+    fn deleted_message_keeps_row_count_and_stats_unchanged() {
+        let chat = make_chat(
+            "Del",
+            &["A", "B"],
+            vec![
+                msg(
+                    (2024, 3, 10),
+                    (10, 0),
+                    0,
+                    "This message was deleted",
+                    Kind::Text,
+                ),
+                msg((2024, 3, 10), (10, 1), 1, "what was that", Kind::Text),
+            ],
+        );
+        let stats_before = chat.stats().all.messages;
+        let mut app = App::new(vec![chat]);
+        app.date = d(2024, 3, 10);
+        let rows_before = app.rows(60).len();
+        assert!(app.motion.trigger_ash(0));
+        assert!(!app.motion.trigger_ash(0)); // once per day visit
+        assert!(app.pace().is_some());
+        app.tick(Duration::from_secs(3));
+        assert_eq!(app.pace(), None);
+        assert_eq!(app.rows(60).len(), rows_before);
+        assert_eq!(app.chats[0].stats().all.messages, stats_before);
+        app.motion.leave_day();
+        assert!(app.motion.trigger_ash(0));
     }
 }

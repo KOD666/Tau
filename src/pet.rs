@@ -159,6 +159,7 @@ pub(crate) struct Pet<'a> {
     pub chat: &'a Chat,
     pub year: i32,
     pub mood: Mood,
+    pub words: Option<[String; 2]>,
     /// Seconds since the mood changed.
     pub age: f32,
     /// Goes up every second.
@@ -180,13 +181,16 @@ impl Pet<'_> {
             _ => None,
         });
 
-        let words = match self.mood {
-            Mood::Reading => ["reading".into(), "along".into()],
-            Mood::Laughing(n) if n >= 7 => ["lost it,".into(), format!("{n} laughs")],
-            Mood::Laughing(n) => ["giggling,".into(), format!("{n} laughs")],
-            Mood::Shocked => ["oh my,".into(), "language!".into()],
-            Mood::Sleepy => ["zzz... why".into(), "are you up".into()],
-            Mood::Ghost(days) => ["ghosted for".into(), format!("{days} days")],
+        let words = match &self.words {
+            Some(words) => words.clone(),
+            None => match self.mood {
+                Mood::Reading => ["reading".into(), "along".into()],
+                Mood::Laughing(n) if n >= 7 => ["lost it,".into(), format!("{n} laughs")],
+                Mood::Laughing(n) => ["giggling,".into(), format!("{n} laughs")],
+                Mood::Shocked => ["oh my,".into(), "language!".into()],
+                Mood::Sleepy => ["zzz... why".into(), "are you up".into()],
+                Mood::Ghost(days) => ["ghosted for".into(), format!("{days} days")],
+            },
         };
         let muted = Style::default().fg(theme.muted);
         let ink = Style::default().fg(theme.ink).add_modifier(Modifier::BOLD);

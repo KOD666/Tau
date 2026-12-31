@@ -12,13 +12,15 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{App, Column, FunnySort, Record, RowKind};
 use crate::backdrop::{self, Backdrop};
 use crate::command;
+use crate::dream;
 use crate::fun::{self, Slang};
 use crate::media::{
     self, CacheKey, CachedImage, MediaEngine, MediaFilter, MediaKind, MediaRequest,
 };
 use crate::model::Chat;
+use crate::motion::{self, ClockOverride, PetOverride, Transition};
 use crate::parse::Kind;
-use crate::pet::{self, Pet};
+use crate::pet::{self, Mood, Pet};
 use crate::stats::{Totals, short_number};
 use crate::theme::Theme;
 use crate::views::{self, Scene, View};
@@ -37,7 +39,7 @@ const DAY_BAR_W: u16 = 21;
 /// The shortest panel of numbers that has room for the pet.
 const PET_PANEL_H: u16 = 12;
 /// Digits drawn with box lines, which terminals join up without gaps.
-const DIGITS: [[&str; 3]; 10] = [
+pub(crate) const DIGITS: [[&str; 3]; 10] = [
     ["┏━┓", "┃ ┃", "┗━┛"],
     [" ╻ ", " ┃ ", " ╹ "],
     ["╺━┓", "┏━┛", "┗━╸"],
@@ -460,8 +462,13 @@ pub fn draw_with_media(
         backdrop::fill_popups(buf, area, theme);
     }
     if let Some(engine) = media {
-        engine.set_wanted(wanted);
-        render_pending_images(buf, &pending, &overlays, engine, theme);
+        if app.motion.is_transitioning() {
+            // Hide pending images while a day transition runs to avoid stale sixel pixels.
+            engine.set_wanted(Vec::new());
+        } else {
+            engine.set_wanted(wanted);
+            render_pending_images(buf, &pending, &overlays, engine, theme);
+        }
     }
 }
 
@@ -1163,16 +1170,31 @@ fn draw_reading(
 }
 
 fn draw_pet(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
-    if let (Some(mood), Some(chat)) = (app.mood, app.chats.get(app.chat)) {
-        let pet = Pet {
-            chat,
-            year: app.date.year(),
-            mood,
-            age: app.mood_age,
-            beat: app.beat,
-        };
-        pet.draw(buf, rect, theme);
-    }
+    let Some(chat) = app.chats.get(app.chat) else {
+        return;
+    };
+    let (mood, words) = match app.motion.pet_override() {
+        Some(PetOverride::Ghost(days)) => (Mood::Ghost(days), None),
+        Some(PetOverride::NewYear) => (Mood::Laughing(9), Some(["another".into(), "year!".into()])),
+        Some(PetOverride::ShockDeleted) => {
+            (Mood::Shocked, Some(["oh.".into(), "what was it?".into()]))
+        }
+        None => {
+            let Some(mood) = app.mood else {
+                return;
+            };
+            (mood, None)
+        }
+    };
+    let pet = Pet {
+        chat,
+        year: app.date.year(),
+        mood,
+        words,
+        age: app.mood_age,
+        beat: app.beat,
+    };
+    pet.draw(buf, rect, theme);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1218,6 +1240,94 @@ fn draw_messages(
     let mood = mood.map(|(chat, i)| pet::mood(chat, chat.day_start(app.date) + i));
     app.set_mood(mood);
 
+    // Trigger deleted message burn once per day visit when it becomes the clock's current message.
+    if !app.motion.is_transitioning()
+        && let (Some(chat), Some(cur)) = (app.chats.get(app.chat), current)
+        && let Some(msg) = chat.day(app.date).get(cur)
+        && msg.kind == Kind::Text
+        && dream::deleted(&msg.text)
+    {
+        app.motion.trigger_ash(cur);
+    }
+
+    if let Some(transition) = app.motion.transition.as_ref() {
+        let local_rect = Rect::new(0, 0, rect.width, rect.height);
+        let mut new_buf = Buffer::empty(local_rect);
+        let preview_msg = draw_messages_body(
+            &mut new_buf,
+            local_rect,
+            rect,
+            body,
+            area,
+            app,
+            theme,
+            show_side_marker,
+            current,
+            false,
+        );
+        let new_snap = motion::copy_rect(&new_buf, local_rect);
+        match transition {
+            Transition::DaySlide { from, dir, age } => {
+                motion::draw_day_slide(buf, rect, from, &new_snap, *dir, *age, theme);
+            }
+            Transition::Silence { from, days, age } => {
+                motion::draw_silence(buf, rect, from, &new_snap, *days, *age, theme);
+            }
+            Transition::TimeJump {
+                from,
+                from_ym,
+                to_ym,
+                dir,
+                age,
+                ..
+            } => {
+                motion::draw_time_jump(
+                    buf, rect, from, &new_snap, *from_ym, *to_ym, *dir, *age, theme,
+                );
+            }
+        }
+        app.last_snapshot = Some(new_snap);
+        return preview_msg;
+    }
+
+    let preview_msg = draw_messages_body(
+        buf,
+        rect,
+        rect,
+        body,
+        area,
+        app,
+        theme,
+        show_side_marker,
+        current,
+        true,
+    );
+    app.last_snapshot = Some(motion::copy_rect(buf, rect));
+    if let Some(ny) = &app.motion.new_year
+        && !ny.queued
+    {
+        motion::draw_new_year(buf, rect, ny.year, ny.first_year, ny.age, theme);
+    }
+    preview_msg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_messages_body(
+    buf: &mut Buffer,
+    rect: Rect,
+    scrollbar_clip: Rect,
+    body: Rect,
+    area: Rect,
+    app: &App,
+    theme: &Theme,
+    show_side_marker: bool,
+    current: Option<usize>,
+    draw_scrollbar: bool,
+) -> Option<usize> {
+    let visible = usize::from(rect.height);
+    let total = app.cached_rows().len();
+    let max_scroll = total.saturating_sub(visible);
+    let _ = scrollbar_clip;
     let muted = Style::default().fg(theme.muted);
     let chat = app.chats.get(app.chat)?;
     let msgs = chat.day(app.date);
@@ -1242,6 +1352,7 @@ fn draw_messages(
     let moments = &chat.stats().moments;
     let day_start = chat.day_start(app.date);
     let mut labelled = None;
+    let mut voice_swapped: Option<usize> = None;
     for (y, row) in (rect.y..rect.bottom()).zip(app.cached_rows().iter().skip(app.scroll)) {
         let Some(msg) = msgs.get(row.msg_index) else {
             continue;
@@ -1286,13 +1397,72 @@ fn draw_messages(
                     (rect.x, rect.x + 2)
                 };
                 buf[(bar_x, y)].set_symbol(bar).set_style(color);
-                render_line(
-                    buf,
-                    Rect::new(text_x, y, w, 1),
-                    Line::from(Span::styled(text.as_str(), style)),
-                );
 
                 let index = day_start + row.msg_index;
+                let is_voice_playing = voice_swapped != Some(index)
+                    && app.voice.is_some_and(|v| v.msg_index == index)
+                    && media::parse_ref(msg).is_some_and(|r| r.kind == MediaKind::Voice);
+                let is_burned_deleted = msg.kind == Kind::Text
+                    && dream::deleted(&msg.text)
+                    && app.motion.is_burned(row.msg_index);
+
+                if is_voice_playing && let Some(voice) = app.voice {
+                    voice_swapped = Some(index);
+                    let progress = if voice.duration > 0.0 {
+                        (voice.pos / voice.duration) as f32
+                    } else {
+                        0.0
+                    };
+                    let bar_area_x = if mine { rect.x } else { rect.x + 2 };
+                    motion::draw_voice_bar(
+                        buf,
+                        Rect::new(bar_area_x, y, room, 1),
+                        &voice.peaks,
+                        progress,
+                        voice.pos,
+                        person_color(theme, msg.who),
+                        theme,
+                        mine,
+                        app.motion_phase,
+                    );
+                } else if is_burned_deleted {
+                    if let Some(ash) = app
+                        .motion
+                        .ash
+                        .as_ref()
+                        .filter(|a| a.msg_index == row.msg_index && !a.done)
+                    {
+                        motion::draw_ash_line(
+                            buf,
+                            Rect::new(text_x, y, w, 1),
+                            rect,
+                            text.as_str(),
+                            mine,
+                            ash.age,
+                            theme,
+                        );
+                    } else {
+                        let gone = "⊘ gone";
+                        let gw = (gone.width() as u16).min(room);
+                        let gx = if mine {
+                            rect.right().saturating_sub(2 + gw)
+                        } else {
+                            rect.x + 2
+                        };
+                        render_line(
+                            buf,
+                            Rect::new(gx, y, gw, 1),
+                            Line::from(Span::styled(gone, muted)),
+                        );
+                    }
+                } else {
+                    render_line(
+                        buf,
+                        Rect::new(text_x, y, w, 1),
+                        Line::from(Span::styled(text.as_str(), style)),
+                    );
+                }
+
                 // A3: subtle arrow marks the media message currently shown in the side preview.
                 if preview_msg == Some(index) && msg.kind == Kind::Media && w + 3 <= room {
                     let marker_x = if mine {
@@ -1335,13 +1505,15 @@ fn draw_messages(
         }
     }
     // Position in the day, drawn on the frame's right edge aligned to `body`.
-    let track = usize::from(body.height.max(1));
-    let thumb = (visible * track / total.max(1)).clamp(1, track);
-    if let Some(offset) = ((track - thumb) * app.scroll).checked_div(max_scroll) {
-        for y in offset..offset + thumb {
-            buf[(area.right() - 1, body.y + y as u16)]
-                .set_symbol("┃")
-                .set_style(Style::default().fg(theme.accent));
+    if draw_scrollbar {
+        let track = usize::from(body.height.max(1));
+        let thumb = (visible * track / total.max(1)).clamp(1, track);
+        if let Some(offset) = ((track - thumb) * app.scroll).checked_div(max_scroll) {
+            for y in offset..offset + thumb {
+                buf[(area.right() - 1, body.y + y as u16)]
+                    .set_symbol("┃")
+                    .set_style(Style::default().fg(theme.accent));
+            }
         }
     }
     preview_msg
@@ -1353,7 +1525,11 @@ fn draw_card(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
     let bold = Style::default().fg(theme.ink).add_modifier(Modifier::BOLD);
-    let minutes = app.clock_minutes();
+    let minutes = match app.motion.clock_override() {
+        Some(ClockOverride::Blank) => None,
+        Some(ClockOverride::Minutes(m)) => Some(m),
+        None => app.clock_minutes(),
+    };
     let time = minutes.map_or("--:--".into(), |m| {
         let m = m as u32;
         format!("{:02}:{:02}", m / 60, m % 60)
@@ -1400,7 +1576,7 @@ fn draw_card(buf: &mut Buffer, rect: Rect, app: &App, theme: &Theme) {
     }
 }
 
-fn draw_big_time(buf: &mut Buffer, x: u16, y: u16, time: &str, style: Style) {
+pub(crate) fn draw_big_time(buf: &mut Buffer, x: u16, y: u16, time: &str, style: Style) {
     for row in [0, 1, 2] {
         let glyphs: Vec<&str> = time
             .chars()
